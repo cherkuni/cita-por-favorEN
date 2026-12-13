@@ -2,7 +2,7 @@
 // @name         Cita Por Favor — TIE Fingerprints, Card Pickup & NIE Checker (Barcelona, EN/RU)
 // @name:ru      Cita Por Favor — huellas + tarjetas + recogida TIE + asignación NIE (Barcelona, вся провинция)
 // @namespace    cita-catcher.local
-// @version      9.25.5
+// @version      9.26.0
 // @description  Local browser assistant for checking Barcelona Extranjería appointments (toma de huellas, expedición de tarjetas, recogida TIE, asignación NIE). Autofills applicant details, supports Cl@ve / Digital Certificate, and alerts via voice when slots are found. Bilingual EN/RU UI.
 // @description:ru Cita Por Favor проверяет ситы по провинции Барселона («Cualquier oficina» — вся провинция, или офисы, выбранные галочками на панели): вкладка сама проверяет наличие сит на toma de huellas, expedición de tarjetas, recogida de tarjeta (получение готовой TIE) и asignación de NIE (первичное назначение номера), при находке заполняет форму и зовёт голосом компьютера — за человеком только SMS-код и Confirmar. Ритм задаётся отдельными пресетами для часовых окон и интервального режима; свои пресеты можно сохранять. Без обхода защиты: реальный браузер, человеческий темп, backoff при блокировке. Личные данные вводятся через панель (кнопка «Изменить мои данные») и хранятся только в Tampermonkey. При входе через Cl@ve можно записать себя или другого человека.
 // @match        https://icp.administracionelectronica.gob.es/*
@@ -27,9 +27,13 @@
   // ============ ЛИЧНЫЕ ДАННЫЕ ============
   // В коде их НЕТ: заполняются один раз через кнопку «👤 Изменить мои данные» на панели
   // и хранятся в хранилище Tampermonkey (переживают обновления скрипта).
+  const DEFAULT_SNIPER_TIMES = '09:01, 11:31, 14:01';
+  const SNIPER_WINDOW_MIN = 15;
+  const MAX_SNIPER_FAILURES = 4;
+
   const DATA_DEFAULTS = {
     lang: 'en',                 // язык панели (en по умолчанию; переключатель EN/RU на панели)
-    docType: 'NIE',             // NIE или PASSPORT (выбор в панели)
+    docType: 'NIE',             // NIE, PASSPORT или DNI (выбор в панели)
     docNumber: '',
     fullName: '',
     birthYear: '',
@@ -44,6 +48,9 @@
     claveCert: false,           // Cl@ve через сертификат (eIdentifier) — авто-клик плитки
     copyFromClave: true,        // false = записываем ДРУГОГО человека: «Copiar a datos
                                 // solicitante» не жмём, имя/NIE/год — из «Моих данных»
+    sniperTimes: DEFAULT_SNIPER_TIMES, // часы снайпера по Мадриду (ЧЧ:ММ) для Gestión Migratoria (пусто = обычное чередование)
+    pauseOnCodOper: true,       // пауза вне расписания до 00:00 Мадрида при активном дневном ограничении Cod. Oper.
+    inPlaceClaveRefresh: true,  // обновлять экран заявителя Cl@ve (acEntrada) на месте без траты дневного лимита NIE
   };
   const store = {
     get: (k, d) => (typeof GM_getValue === 'function')
@@ -201,14 +208,198 @@
       labelEn: 'ASIGNACIÓN DE NIE (Policía — first-time NIE number)',
       keyword: 'ASIGNACION NIE' },
   ];
+  // ============ ВРЕМЯ ПО МАДРИДУ (Europe/Madrid) И РАСПИСАНИЕ СНАЙПЕРА ============
+  const MADRID_FMT = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Europe/Madrid',
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit',
+    hourCycle: 'h23',
+  });
+  function madridParts(ts) {
+    const d = new Date(ts != null ? ts : Date.now());
+    const parts = MADRID_FMT.formatToParts(d);
+    const get = (type) => {
+      const p = parts.find((x) => x.type === type);
+      return p ? p.value : '00';
+    };
+    const year = parseInt(get('year'), 10);
+    const month = parseInt(get('month'), 10);
+    const dayNum = parseInt(get('day'), 10);
+    const hour = parseInt(get('hour'), 10) % 24;
+    const minute = parseInt(get('minute'), 10);
+    const second = parseInt(get('second'), 10);
+    const day = get('year') + '-' + get('month') + '-' + get('day');
+    const hhmm = String(hour).padStart(2, '0') + ':' + String(minute).padStart(2, '0');
+    return {
+      year, month, dayNum, day, hour, minute, second,
+      minutesOfDay: hour * 60 + minute,
+      hhmm,
+      stamp: day + ' ' + hhmm,
+    };
+  }
+  function madridInstantMs(year, month, dayNum, minutesOfDay, seconds) {
+    const h = Math.floor(minutesOfDay / 60);
+    const m = minutesOfDay % 60;
+    const s = seconds || 0;
+    const targetUtcLike = Date.UTC(year, month - 1, dayNum, h, m, s);
+    let guess = targetUtcLike;
+    for (let i = 0; i < 2; i++) {
+      const p = madridParts(guess);
+      const actualUtcLike = Date.UTC(p.year, p.month - 1, p.dayNum, p.hour, p.minute, p.second);
+      guess += (targetUtcLike - actualUtcLike);
+    }
+    return guess;
+  }
+  function nextMadridMidnightMs(nowTs) {
+    const p = madridParts(nowTs);
+    return madridInstantMs(p.year, p.month, p.dayNum + 1, 0, 5);
+  }
+  function shouldAutoResumeMorning(pausedAtTs, nowTs) {
+    if (!pausedAtTs) return false;
+    const now = nowTs != null ? nowTs : Date.now();
+    const p = madridParts(now);
+    const resumeAt = madridInstantMs(p.year, p.month, p.dayNum, 8 * 60 + 15, 0);
+    return pausedAtTs < resumeAt && now >= resumeAt;
+  }
+  function parseSniperTimes(raw) {
+    const txt = String(raw == null ? '' : raw).trim();
+    if (!txt) return [];
+    const slots = [];
+    for (const item of txt.split(/[,;]/)) {
+      const token = item.trim();
+      if (!token) return null;
+      const m = token.match(/^(\d{1,2}):(\d{2})$/);
+      if (!m) return null;
+      const h = parseInt(m[1], 10), min = parseInt(m[2], 10);
+      if (h > 23 || min > 59) return null;
+      const total = h * 60 + min;
+      if (!slots.includes(total)) slots.push(total);
+    }
+    slots.sort((a, b) => a - b);
+    return slots.length <= 12 ? slots : null;
+  }
+  function normalizeSniperTimes(raw) {
+    const slots = parseSniperTimes(raw);
+    if (slots === null) return null;
+    return slots.map((s) =>
+      String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0')
+    ).join(', ');
+  }
+  const formatSlotHhmm = (slot) =>
+    String(Math.floor(slot / 60)).padStart(2, '0') + ':' + String(slot % 60).padStart(2, '0');
+  function configuredSniperSlots() {
+    if (!(DATA.tramites || []).includes('tarjetas')) return [];
+    return parseSniperTimes(DATA.sniperTimes) || [];
+  }
+  function isHybridSniperMode() {
+    const sel = activeTramites();
+    return sel.length > 1 && sel.some((t) => t.key === 'tarjetas') && configuredSniperSlots().length > 0;
+  }
+  function isStandaloneSniperMode() {
+    const sel = activeTramites();
+    return sel.length === 1 && sel[0].key === 'tarjetas' && configuredSniperSlots().length > 0;
+  }
+  function syncSniperState(nowTs) {
+    const p = madridParts(nowTs);
+    const slots = configuredSniperSlots();
+    let st = null;
+    try { st = JSON.parse(localStorage.getItem('ck_sniperState') || 'null'); } catch (e) {}
+    if (!st || st.day !== p.day || !Array.isArray(st.completed) || typeof st.failures !== 'object') {
+      st = { day: p.day, completed: [], failures: {} };
+    }
+    let changed = false;
+    for (const slot of slots) {
+      if (p.minutesOfDay >= slot + SNIPER_WINDOW_MIN && !st.completed.includes(slot)) {
+        st.completed.push(slot);
+        changed = true;
+      }
+    }
+    if (changed || !localStorage.getItem('ck_sniperState')) {
+      localStorage.setItem('ck_sniperState', JSON.stringify(st));
+    }
+    return st;
+  }
+  function dueSniperSlot(nowTs) {
+    const slots = configuredSniperSlots();
+    if (!slots.length) return null;
+    const p = madridParts(nowTs);
+    const st = syncSniperState(nowTs);
+    for (const slot of slots) {
+      if (!st.completed.includes(slot) && p.minutesOfDay >= slot && p.minutesOfDay < slot + SNIPER_WINDOW_MIN) {
+        return slot;
+      }
+    }
+    return null;
+  }
+  function nextSniperWakeMs(nowTs) {
+    const slots = configuredSniperSlots();
+    if (!slots.length) return 0;
+    const now = nowTs != null ? nowTs : Date.now();
+    const p = madridParts(now);
+    const st = syncSniperState(now);
+    for (const slot of slots) {
+      if (!st.completed.includes(slot) && slot > p.minutesOfDay) {
+        const wake = madridInstantMs(p.year, p.month, p.dayNum, slot, 0);
+        if (wake > now) return wake;
+      }
+    }
+    return madridInstantMs(p.year, p.month, p.dayNum + 1, slots[0], 0);
+  }
+  function markSniperCompleted(nowTs) {
+    const slots = configuredSniperSlots();
+    if (!slots.length) return;
+    const st = syncSniperState(nowTs);
+    const activeSlot = parseInt(SS.get('sniperSlot') || '-1', 10);
+    const due = activeSlot >= 0 ? activeSlot : dueSniperSlot(nowTs);
+    if (due !== null && due >= 0 && !st.completed.includes(due)) {
+      st.completed.push(due);
+      localStorage.setItem('ck_sniperState', JSON.stringify(st));
+    }
+    SS.del('sniperSlot');
+  }
+  function noteSniperFailure(nowTs) {
+    const due = dueSniperSlot(nowTs);
+    if (due === null) return false;
+    const st = syncSniperState(nowTs);
+    const count = (st.failures[due] || 0) + 1;
+    st.failures[due] = count;
+    if (count >= MAX_SNIPER_FAILURES) {
+      if (!st.completed.includes(due)) st.completed.push(due);
+      localStorage.setItem('ck_sniperState', JSON.stringify(st));
+      SS.del('sniperSlot');
+      return false;
+    }
+    localStorage.setItem('ck_sniperState', JSON.stringify(st));
+    return true;
+  }
+
   function activeTramites() {
     const sel = TRAMITES.filter((t) => (DATA.tramites || []).includes(t.key));
     return sel.length ? sel : [TRAMITES[0]];
   }
-  // текущая услуга цикла: без активной проверки — первая отмеченная, в проверке — по кругу
+  // текущая услуга цикла: при активном окне снайпера Мадрида приоритетно идёт
+  // Gestión Migratoria (tarjetas); вне окон в гибридном режиме идут остальные услуги (huellas 24/7).
   function currentTramite() {
     const list = activeTramites();
     if (!driving()) return list[0];
+    if (!onceOnly()) {
+      const due = dueSniperSlot();
+      if (due !== null) {
+        const tarj = list.find((t) => t.key === 'tarjetas');
+        if (tarj) {
+          SS.set('sniperSlot', String(due));
+          return tarj;
+        }
+      }
+      SS.del('sniperSlot');
+      if (isHybridSniperMode()) {
+        const bg = list.filter((t) => t.key !== 'tarjetas');
+        if (bg.length) {
+          const i = parseInt(SS.get('tramIdx') || '0', 10) % bg.length;
+          return bg[i];
+        }
+      }
+    }
     const i = parseInt(SS.get('tramIdx') || '0', 10) % list.length;
     return list[i];
   }
@@ -223,7 +414,8 @@
     SLOTS_FOUND_FINAL: ['🎉', 'СИТЫ — финал, SMS+Confirmar', 'SLOTS — final, SMS+Confirmar'],
     SLOTS_CONFIRMED:   ['✅', 'СИТА ПОДТВЕРЖДЕНА', 'APPOINTMENT CONFIRMED'], // после Confirmar, экран успеха
     CONFIG:            ['⚙️', 'старт', 'start'],
-    RESUMED:           ['🔄', 'ожил после заморозки', 'resumed after freeze'],
+    RESUMED:           ['🔄', 'ожил после паузы', 'resumed'],
+    AUTO_PAUSED:       ['⏸️', 'авто-пауза (страница)', 'auto-paused (page action)'],
     CLAVE_NEEDED:      ['🔐', 'Cl@ve: нужен вход', 'Cl@ve: login needed'],
     CLAVE_AUTH_WAIT:   ['🔐', 'Cl@ve: авторизация', 'Cl@ve: waiting auth'],
     SLOTS_LOST:        ['⚠️', 'слоты сорвались', 'slots lost'],
@@ -248,6 +440,9 @@
   // списке пресетов «Настроить ритм проверки», к ритму и относится.
   function settingsSummary(withOffice = true) { // журнал — с офисом; панель просит без
     const parts = [(DATA.tramites || []).join('+') || 'huellas'];
+    if (configuredSniperSlots().length) {
+      parts.push(L('снайпер ', 'sniper ') + configuredSniperSlots().map(formatSlotHhmm).join('/'));
+    }
     if (DATA.useClave) parts.push(DATA.claveCert ? L('Cl@ve-серт', 'Cl@ve-cert') : L('Cl@ve-моб', 'Cl@ve-mob'));
     else parts.push(L('аноним', 'no-Cl@ve'));
     if (withOffice) {
@@ -475,7 +670,7 @@
   }
   // служебные записи журнала — НЕ проверки, в счётчик «сегодня» не идут
   // (SLOTS_CAPTCHA/FINAL — продолжение уже посчитанной находки, не новая проверка)
-  const META_STATES = ['CONFIG', 'RESUMED', 'CLAVE_NEEDED', 'CLAVE_AUTH_WAIT',
+  const META_STATES = ['CONFIG', 'RESUMED', 'AUTO_PAUSED', 'CLAVE_NEEDED', 'CLAVE_AUTH_WAIT',
     'SLOTS_CAPTCHA', 'SLOTS_FOUND_FINAL', 'SLOTS_CONFIRMED', 'SITE_MAINTENANCE'];
   function todayCount() {
     const day = new Date().toDateString();
@@ -522,6 +717,116 @@
     if (getBlocks() && Date.now() - getLastBlockAt() > CONFIG.blockDecayMin * 60000) setBlocks(0);
   }
 
+  // ---------- очистка ;jsessionid из URL сервлетов ICP ----------
+  const cleanPathname = (p) => String(p != null ? p : location.pathname).replace(/;[^/?#]*/g, '');
+  const cleanEndpoint = () => (cleanPathname(location.pathname).split('/').pop() || '');
+  const isCitarStartUrl = (u) => /\/citar(?:;[^/?#]*)?\?p=/i.test(String(u != null ? u : location.href));
+
+  // ---------- адаптивная прибавка к интервалу после HTTP 429 (+30 с за 429) ----------
+  function get429PenaltySec() {
+    try {
+      const obj = JSON.parse(localStorage.getItem('ck_429Penalty') || 'null');
+      if (!obj || obj.day !== madridParts().day) return 0;
+      if (Date.now() - (obj.ts || 0) > CONFIG.blockDecayMin * 60000) return 0;
+      return Math.min(Math.max(obj.sec || 0, 0), 180);
+    } catch (e) { return 0; }
+  }
+  function bump429Penalty() {
+    const next = Math.min(get429PenaltySec() + 30, 180);
+    localStorage.setItem('ck_429Penalty', JSON.stringify({
+      day: madridParts().day, sec: next, ts: Date.now(),
+    }));
+  }
+  function decay429Penalty() {
+    const cur = get429PenaltySec();
+    if (!cur) return;
+    const next = Math.max(cur - 15, 0);
+    if (!next) localStorage.removeItem('ck_429Penalty');
+    else localStorage.setItem('ck_429Penalty', JSON.stringify({
+      day: madridParts().day, sec: next, ts: Date.now(),
+    }));
+  }
+
+  // ---------- учёт дневного лимита NIE (Cod. Oper.) и снятия ограничения среди дня ----------
+  function extractCodOper(text) {
+    const raw = String(text || '');
+    const before = raw.match(/(\d{4})\s+Cod\.?\s*Oper/i);
+    if (before) return before[1];
+    const after = raw.match(/Cod\.?\s*Oper[a-z.]*\s*:?\s*(\d{4})/i);
+    if (after) return after[1];
+    if (/\bcod\.?\s*oper\b/i.test(raw)) return 'Cod';
+    return '';
+  }
+  function readCodDay(nowTs) {
+    const day = madridParts(nowTs).day;
+    let st = null;
+    try { st = JSON.parse(localStorage.getItem('ck_codDay') || 'null'); } catch (e) {}
+    if (!st || st.day !== day) {
+      st = {
+        day, sent: 0, clean: 0, cod: 0, bannerChecks: 0,
+        restricted: false, firstCodAt: 0, lastCodAt: 0, lastCleanAt: 0, liftedAt: 0,
+        attempts: [],
+      };
+    }
+    if (!Array.isArray(st.attempts)) st.attempts = [];
+    return st;
+  }
+  function recordCodAttempt(opts) {
+    const now = Date.now();
+    const p = madridParts(now);
+    const st = readCodDay(now);
+    if (!opts.submitted) {
+      st.bannerChecks = (st.bannerChecks || 0) + 1;
+      localStorage.setItem('ck_codDay', JSON.stringify(st));
+      return st;
+    }
+    st.sent = (st.sent || 0) + 1;
+    const svc = opts.svc || currentTramite().key;
+    if (opts.codCode) {
+      st.cod = (st.cod || 0) + 1;
+      if (!st.restricted) st.firstCodAt = now;
+      st.restricted = true;
+      st.lastCodAt = now;
+      st.liftedAt = 0;
+      st.attempts.push({ t: now, hhmm: p.hhmm, stamp: p.stamp, svc, cod: opts.codCode, found: false });
+    } else {
+      if (!opts.found) st.clean = (st.clean || 0) + 1;
+      st.lastCleanAt = now;
+      if (st.restricted) {
+        st.restricted = false;
+        st.liftedAt = now; // mid-day ban lifted!
+      }
+      st.attempts.push({ t: now, hhmm: p.hhmm, stamp: p.stamp, svc, cod: '', found: !!opts.found });
+    }
+    while (st.attempts.length > 12) st.attempts.shift();
+    localStorage.setItem('ck_codDay', JSON.stringify(st));
+    return st;
+  }
+  function shouldPauseUntilMidnightForCod() {
+    if (!DATA.pauseOnCodOper || onceOnly()) return false;
+    const st = readCodDay();
+    if (!st.restricted || !st.cod) return false;
+    // Запланированные слоты снайпера гарантированно стреляют всегда; при Cl@ve
+    // ожидание на баннере acEntrada попыток не тратит — пауза до полуночи нужна
+    // только непрерывному нерасписанному режиму без Cl@ve.
+    if (configuredSniperSlots().length > 0) return false;
+    if (DATA.useClave && activeTramites().some((t) => t.key === 'huellas' || t.key === 'nie')) return false;
+    return true;
+  }
+
+  // ---------- выбор офиса на Шаге 1 (с поочерёдным перебором для Recogida при 2+ офисах) ----------
+  function wantedOfficeSelection(tramKey, advanceIfMultiRecogida) {
+    const sel = selectedOffices();
+    if (sel.length === 1) return { key: sel[0].key, office: sel[0] };
+    if (tramKey === 'recogida' && sel.length >= 2) {
+      const idx = parseInt(SS.get('recogidaOffIdx') || '0', 10);
+      const picked = sel[idx % sel.length];
+      if (advanceIfMultiRecogida) SS.set('recogidaOffIdx', String(idx + 1));
+      return { key: picked.key, office: picked };
+    }
+    return { key: 'CUALQUIER', office: null };
+  }
+
   // ---------- скользящий лимит проверок (главная защита от WAF) ----------
   // ck_hits — метки времени последних обращений к сайту (проверка = 1 запись).
   // Держим ≤ maxPerWindow за windowMin минут (порог WAF по данным 22–23.07).
@@ -544,10 +849,35 @@
   // ритм (как и форсаж): авто-навигации нет, каждый экран — по кнопке.
   // v9.0: ✋-пауза («не трогай страницу») ушла — её роль играет пошаговый режим.
   const stepMode = () => SS.get('step') === '1';
+  const autoPausedAt = () => parseInt(SS.get('autoPausedAt') || '0', 10);
+  const isAutoPaused = () => autoPausedAt() > 0;
   let forcingStep = false; // кнопка «Сделать шаг» пропускает паузы на один тик
   let stopped = false;
   let waiting = false; // чекер ждёт следующую проверку — автофилл-автомат молчит
   let wasTranslated = false; // v9.4: страница сейчас переведена (для heartbeat)
+
+  function triggerAutoPause(detail) {
+    if (!driving() || stepMode() || foundMode() || isAutoPaused()) return;
+    SS.set('autoPausedAt', String(Date.now()));
+    recordResult('AUTO_PAUSED', detail);
+    status(L(
+      '⏸ Авто-пауза: вы действовали на странице — нажмите «Возобновить» (утром авто-снятие в 08:15 Мадрид)',
+      '⏸ Auto-paused: you interacted with the page — click "Resume" (auto-resumes at 08:15 Madrid)'
+    ), '#ffd27f');
+    renderState();
+  }
+  function resumeAutoPause(isMorningAuto) {
+    if (!isAutoPaused()) return;
+    SS.del('autoPausedAt');
+    SS.del('nextAt');
+    waiting = false; stopped = false;
+    recordResult('RESUMED', isMorningAuto ? '08:15 Madrid' : L('вручную', 'manual'));
+    status(isMorningAuto
+      ? L('🌅 08:15 Мадрид — утреннее авто-возобновление проверки…', '🌅 08:15 Madrid — morning auto-resume starting…')
+      : L('▶️ Проверка возобновлена…', '▶️ Checking resumed…'), '#7CFC00');
+    renderState();
+    startNewCheck();
+  }
 
   // ---------- голосовые алерты ----------
   const FALLBACK_TEXT = {
@@ -713,7 +1043,8 @@
     return (parseHotHours(RUN.hotHours) || []).some(([a, b]) => h >= a && h < b);
   };
   function jitteredDelayMs() {
-    if (boostRun()) return RUN.boostSec * 1000 * (0.85 + Math.random() * 0.3);
+    const penaltyMs = get429PenaltySec() * 1000;
+    if (boostRun()) return RUN.boostSec * 1000 * (0.85 + Math.random() * 0.3) + penaltyMs;
 
     // ЖЁСТКИЙ ПОТОЛОК: не больше maxPerWindow проверок за скользящее окно
     // windowMin. Проверяется первым. Если бюджет исчерпан — ждём, пока самая
@@ -722,11 +1053,11 @@
       SS.set('lastGap', L('лимит окна', 'window limit'));
       const freeAt = oldestHitInWindow() + RUN.windowMin * 60000;
       const wait = freeAt - Date.now();
-      return Math.max(wait, 30000) + Math.random() * 30000;
+      return Math.max(wait, 30000) + Math.random() * 30000 + penaltyMs;
     }
     SS.del('lastGap');
 
-    if (RUN.mode === 'hourly') return hourlyDelayMs();
+    if (RUN.mode === 'hourly') return hourlyDelayMs() + penaltyMs;
     const hot = inHotHours();
 
     // Горячий час: проверки ВРАЗБРОС — случайный интервал (в среднем
@@ -735,12 +1066,12 @@
     if (hot) {
       const min = RUN.hotIntervalMinSec * 1000;
       const max = RUN.hotIntervalMaxSec * 1000;
-      return min + Math.random() * (max - min);
+      return min + Math.random() * (max - min) + penaltyMs;
     }
     // не горячий час — спокойный базовый интервал
     const min = RUN.intervalMinMin * 60000;
     const max = RUN.intervalMaxMin * 60000;
-    return min + Math.random() * (max - min);
+    return min + Math.random() * (max - min) + penaltyMs;
   }
   // Следующее место в серии «первые N минут часа». Уже завершённые проверки
   // считаются по ck_hits, поэтому первый ручной старт внутри окна входит в N.
@@ -771,14 +1102,38 @@
     next.setHours(RUN.activeFrom, 0, 0, 0);
     return next.getTime() + Math.random() * 10 * 60000;
   }
-  function scheduleNext(delayMs, why) {
-    // форсаж НЕ сдвигаем на «утро»: ночной форсаж = долбим сейчас
-    const at = (boostRun() || RUN.mode === 'hourly')
-      ? (Date.now() + delayMs) : clampToActiveHours(Date.now() + delayMs);
+  function scheduleNext(delayMs, why, opts) {
+    const exact = !!(opts && opts.exactDelay);
+    let at;
+    let finalWhy = why || L('Сит нет', 'No slots');
+    SS.del('waitKind');
+    if (exact) {
+      at = Date.now() + delayMs;
+    } else if (isStandaloneSniperMode() && dueSniperSlot() === null) {
+      at = nextSniperWakeMs();
+      const mp = madridParts(at);
+      SS.set('waitKind', 'sniper');
+      finalWhy = L('🎯 Снайпер: ждём окно ' + mp.hhmm + ' Мадрид', '🎯 Sniper: waiting for ' + mp.hhmm + ' Madrid');
+    } else if (shouldPauseUntilMidnightForCod()) {
+      at = nextMadridMidnightMs();
+      SS.set('waitKind', 'codMidnight');
+      finalWhy = L('🛡️ Cod. Oper. (дневной лимит NIE) — пауза до 00:00 Мадрид', '🛡️ Cod. Oper. (daily NIE limit) — paused until 00:00 Madrid');
+    } else {
+      // форсаж НЕ сдвигаем на «утро»: ночной форсаж = долбим сейчас
+      at = (boostRun() || RUN.mode === 'hourly')
+        ? (Date.now() + delayMs) : clampToActiveHours(Date.now() + delayMs);
+      if (isHybridSniperMode() && dueSniperSlot() === null) {
+        const sniperAt = nextSniperWakeMs();
+        if (sniperAt && sniperAt < at) {
+          at = sniperAt;
+          SS.set('waitKind', 'sniper');
+        }
+      }
+    }
     SS.set('nextAt', String(at));
-    SS.set('why', why || L('Сит нет', 'No slots'));
+    SS.set('why', finalWhy);
     waiting = true;
-    status('⏳ ' + (why || L('Жду следующую проверку', 'Waiting for next check')), '#ffd27f');
+    status('⏳ ' + finalWhy, '#ffd27f');
   }
   // v9.4: «назад» во время отсчёта паузы. Chrome часто отдаёт прошлую страницу
   // из кэша (bfcache): без перезагрузки boot() не выполняется, и страница
@@ -794,6 +1149,7 @@
     SS.del('on'); SS.del('nextAt'); SS.del('once'); SS.del('boostRun');
     SS.del('deepFill'); // v9.5: маркер глубины не должен переживать стоп
     SS.del('clavePending'); // не тащить флаг Cl@ve в выключенное состояние (v7.27)
+    SS.del('autoPausedAt'); SS.del('sniperSlot'); SS.del('waitKind'); SS.del('viaRefresh');
     localStorage.removeItem('ck_claveResume'); // не воскрешать проверку после ручного стопа
     waiting = false; stopped = true;
     stopAlertLoop(); // v9.23: «вкладка должна стать тихой» — глушим зов и отсюда,
@@ -844,7 +1200,7 @@
       // остаёмся: важно снять waiting/stopped, иначе tick останется заперт и
       // проверка не начнётся (nextAt кнопкой уже стёрт, таймеров больше нет).
       // Следующий тик (≤1 с) поведёт экран дальше по потоку.
-      SS.del('viaVolver');
+      SS.del('viaVolver'); SS.del('viaRefresh');
       waiting = false; stopped = false;
       status(onForm ? L('▶️ Проверяю прямо с этой формы…', '▶️ Checking directly from this form…')
         : onProvince ? L('▶️ Проверяю с экрана провинции…', '▶️ Checking from province selection…')
@@ -852,22 +1208,41 @@
         : L('▶️ Продолжаю заполнение заявителя…', '▶️ Continuing applicant form…'));
       return;
     }
+    // Если мы уже стоим на авторизованном экране заявителя Cl@ve (/acEntrada) с баннером
+    // «no hay citas disponibles» и следующая проверка идёт по той же услуге и тому же выбору
+    // офиса — делаем чистый GET того же URL (location.assign(location.href)): 0 трат дневного
+    // лимита NIE, без повторного прохода Шага 1 и шлюза Cl@ve, без повторной отправки POST.
+    const nextTram = currentTramite();
+    const wantOff = wantedOfficeSelection(nextTram.key, false);
+    if (driving() && verdict && DATA.useClave && DATA.inPlaceClaveRefresh !== false &&
+        cleanEndpoint() === 'acEntrada' && !!document.querySelector('#txtIdCitado') &&
+        dueSniperSlot() === null &&
+        SS.get('activeTramKey') === nextTram.key &&
+        SS.get('activeOfficeKey') === wantOff.key) {
+      status(L('⟳ Обновляю экран Cl@ve на месте (0 трат лимита NIE)…', '⟳ Refreshing Cl@ve form in-place (0 NIE attempts spent)…'));
+      SS.del('viaVolver');
+      SS.set('viaRefresh', '1');
+      SS.set('forceNow', '1');
+      location.assign(location.href);
+      return;
+    }
     if (driving() && !recently('volver', 4000) && verdict) {
-      const v = findVolverBtn();
-      if (v) {
-        status(L('↩️ Возвращаюсь к поиску сит (Volver)…', '↩️ Returning to search (Volver)…'));
+      const exitCtrl = findExitNoCitasBtn();
+      if (exitCtrl) {
+        status(L('↩️ Возвращаюсь к поиску сит (' + exitCtrl.name + ')…', '↩️ Returning to search (' + exitCtrl.name + ')…'));
+        SS.del('viaRefresh');
         SS.set('viaVolver', '1');
         SS.set('volverAt', String(Date.now()));
         SS.set('forceNow', '1'); // новая страница поведёт форму сразу, без ритма
-        v.click();
+        exitCtrl.el.click();
         return;
       }
       // вердикт на экране, а кнопку не нашли — перезаход; в журнале будет ↪,
       // чтобы причина была видна без смотреть на экран
       SS.set('volverMiss', '1');
-      status(L('↩️ Volver не нашёл на этом экране — перезаход страницей…', '↩️ Volver not found on this screen — reloading start page…'), '#ffd27f');
+      status(L('↩️ Кнопку Volver/Salir не нашёл — перезаход страницей…', '↩️ Volver/Salir not found — reloading start page…'), '#ffd27f');
     }
-    SS.del('viaVolver');
+    SS.del('viaVolver'); SS.del('viaRefresh');
     SS.set('forceNow', '1'); // и после перезахода — вести форму без ожидания ритма
     location.replace(SS.get('startUrl') || DEFAULT_START);
   }
@@ -888,6 +1263,18 @@
       status(L('🌐 Перевод выключен — снова вижу экраны сайта', '🌐 Page translation turned off — reading site screens again'), '#8fd498');
     }
     if (!driving()) return;
+    if (isAutoPaused()) {
+      if (shouldAutoResumeMorning(autoPausedAt(), Date.now())) {
+        resumeAutoPause(true);
+        return;
+      }
+      status(L(
+        '⏸ Авто-пауза: вы действовали на странице — нажмите «Возобновить проверку»',
+        '⏸ Auto-paused: you interacted with the page — click "Resume Checking"'
+      ), '#ffd27f');
+      document.title = L('⏸ пауза — cita checker', '⏸ paused — cita checker');
+      return;
+    }
     const nextAt = parseInt(SS.get('nextAt') || '0', 10);
     if (!nextAt) return;
     if (stepMode()) return; // пошаговый замораживает ритм — не перезагружать самим
@@ -901,6 +1288,16 @@
         status(L('🔄 Начинаю следующую проверку…', '🔄 Starting next check…'));
         startNewCheck();
       }
+      return;
+    }
+    const waitKind = SS.get('waitKind') || '';
+    if (waitKind === 'codMidnight' || (waitKind === 'sniper' && left > 60 * 60000)) {
+      const mp = madridParts(nextAt);
+      const label = waitKind === 'codMidnight'
+        ? L('🛡️ Лимит Cod. Oper. до 00:00 Мадрид', '🛡️ Cod. Oper. pause until 00:00 Madrid')
+        : L('🎯 Снайпер: следующая в ' + mp.hhmm + ' Мадрид', '🎯 Sniper: next at ' + mp.hhmm + ' Madrid');
+      status(label, '#ffd27f');
+      document.title = (waitKind === 'codMidnight' ? '🛡️ 00:00' : '🎯 ' + mp.hhmm) + ' — cita checker';
       return;
     }
     if (left > 90 * 60000) {
@@ -1111,7 +1508,8 @@
   }
 
   let stateEl = null, statusEl = null, statsEl = null, settingsLineEl = null;
-  let runBtn = null, boostCapEl = null, boostLabelEl = null;
+  let codBarBtn = null, codDetailEl = null, codDetailOpen = false;
+  let runBtn = null, resumePauseBtn = null, boostCapEl = null, boostLabelEl = null;
   let rhythmChipEl = null, boostChipEl = null, rhythmAccHdr = null, boostAccHdr = null;
   let rhythmFormRef = null, boostFormRef = null, setFormOpenFn = null;
   let stepToggle = null, stepGoBtn = null, imHereBtn = null;
@@ -1149,12 +1547,16 @@
       let txt, color;
       if (foundMode()) { txt = L('● СИТЫ НАЙДЕНЫ — доделываем вместе', '● SLOTS FOUND — finishing together'); color = THEME.success; }
       else if (stepMode()) { txt = L('● Пошаговый режим — ритм заморожен', '● Step-by-step mode — rhythm paused'); color = THEME.warning; }
+      else if (isAutoPaused()) { txt = L('● Авто-пауза (действие на странице)', '● Auto-paused (page interaction)'); color = THEME.warning; }
       else if (boostRun()) { txt = L('● Идёт проверка · ', '● Running · ') + paceTxt; color = THEME.warning; }
       else if (rhythmOn()) { txt = L('● Идёт проверка · ', '● Running · ') + paceTxt; color = THEME.success; }
       else if (onceMode()) { txt = L('● Разовая проверка… · ', '● Single check… · ') + paceTxt; color = THEME.accent; }
       else { txt = L('● Выкл · ', '● OFF · ') + paceTxt; color = THEME.textSecondary; }
       stateEl.textContent = txt;
       stateEl.style.color = color;
+    }
+    if (resumePauseBtn) {
+      resumePauseBtn.style.display = (driving() && isAutoPaused()) ? 'block' : 'none';
     }
     if (runBtn) {
       const on = rhythmOn() || boostRun(); // v9.3: стоп виден и когда цикл идёт форсажным темпом
@@ -1186,6 +1588,77 @@
       if (stepGoBtn) stepGoBtn.style.display = s ? 'block' : 'none';
     }
   }
+  function renderCodBar() {
+    if (!codBarBtn || !codDetailEl) return;
+    const st = readCodDay();
+    let summaryTxt, summaryColor;
+    if (st.restricted) {
+      const since = st.firstCodAt ? madridParts(st.firstCodAt).hhmm : '—';
+      summaryTxt = L(
+        '⚠️ Запросы NIE: ' + st.sent + ' (чистых ' + st.clean + ', Cod. Oper. ' + st.cod + ') · с ' + since + ' ⓘ',
+        '⚠️ NIE requests: ' + st.sent + ' (' + st.clean + ' clean, ' + st.cod + ' Cod. Oper.) · since ' + since + ' ⓘ'
+      );
+      summaryColor = THEME.warning;
+    } else if (st.liftedAt) {
+      const lifted = madridParts(st.liftedAt).hhmm;
+      summaryTxt = L(
+        '✅ Запросы NIE: ' + st.sent + ' (чистых ' + st.clean + ', Cod. Oper. ' + st.cod + ') · снято в ' + lifted + ' ⓘ',
+        '✅ NIE requests: ' + st.sent + ' (' + st.clean + ' clean, ' + st.cod + ' Cod. Oper.) · lifted ' + lifted + ' ⓘ'
+      );
+      summaryColor = THEME.success;
+    } else {
+      const bNote = st.bannerChecks ? L(' · баннер ' + st.bannerChecks, ' · banner ' + st.bannerChecks) : '';
+      summaryTxt = L(
+        '🛡️ Запросы NIE: ' + st.sent + ' (чистых ' + st.clean + ')' + bNote + ' · без Cod. Oper. ⓘ',
+        '🛡️ NIE requests: ' + st.sent + ' (' + st.clean + ' clean)' + bNote + ' · no Cod. Oper. ⓘ'
+      );
+      summaryColor = THEME.textSecondary;
+    }
+    codBarBtn.textContent = summaryTxt;
+    codBarBtn.style.color = summaryColor;
+    codBarBtn.setAttribute('aria-expanded', codDetailOpen ? 'true' : 'false');
+    codDetailEl.style.display = codDetailOpen ? 'block' : 'none';
+    if (!codDetailOpen) return;
+
+    while (codDetailEl.firstChild) codDetailEl.removeChild(codDetailEl.firstChild);
+    const metaLines = [
+      L('Последний чистый запрос: ', 'Last clean request: ') +
+        (st.lastCleanAt ? madridParts(st.lastCleanAt).stamp : L('пока нет', 'none yet')),
+    ];
+    if (st.bannerChecks) {
+      metaLines.push(L('Проверок баннера Cl@ve (0 трат лимита): ', '0-cost Cl@ve banner checks: ') + st.bannerChecks);
+    }
+    if (st.firstCodAt) {
+      metaLines.push(L('Первый Cod. Oper.: ', 'First Cod. Oper.: ') + madridParts(st.firstCodAt).stamp);
+    }
+    if (st.lastCodAt && st.lastCodAt !== st.firstCodAt) {
+      metaLines.push(L('Последний Cod. Oper.: ', 'Last Cod. Oper.: ') + madridParts(st.lastCodAt).stamp);
+    }
+    const metaDiv = document.createElement('div');
+    metaDiv.style.cssText = 'font-size:10.5px;line-height:1.4;color:' + THEME.textSecondary;
+    metaDiv.textContent = metaLines.join('\n');
+    metaDiv.style.whiteSpace = 'pre-line';
+    codDetailEl.appendChild(metaDiv);
+
+    const recent = st.attempts.slice(-10).reverse();
+    if (recent.length) {
+      const list = document.createElement('div');
+      list.style.cssText = 'margin-top:5px;padding-top:5px;border-top:1px solid ' + THEME.border +
+        ';font:10.5px/1.5 ui-monospace,Menlo,Consolas,monospace';
+      for (const item of recent) {
+        const row = document.createElement('div');
+        row.style.color = item.found ? THEME.success : item.cod ? THEME.warning : THEME.textPrimary;
+        const verdict = item.found
+          ? L('🎉 Найдены ситы', '🎉 Slots found')
+          : item.cod
+            ? 'Cod. Oper. ' + item.cod
+            : L('Чисто', 'Clean');
+        row.textContent = item.hhmm + ' · ' + item.svc + ' · ' + verdict;
+        list.appendChild(row);
+      }
+      codDetailEl.appendChild(list);
+    }
+  }
   function renderStats() {
     if (statsEl) {
       const last = lastResult();
@@ -1195,6 +1668,7 @@
       statsEl.textContent =
         L('сегодня: ', 'today: ') + todayCount() + L(' (блоков: ', ' (blocks: ') + todayBlocks() + L(') | последняя: ', ') | last: ') + lastTxt;
     }
+    renderCodBar();
     if (settingsLineEl) {
       const helper = helperOk === null ? '⚪️' : helperOk ? '🟢' : '🔴';
       // v9.2: без офиса (выбран селектором выше), без версии (переехала в
@@ -1293,6 +1767,21 @@
     statsEl = document.createElement('div');
     statsEl.style.cssText = 'font-size:11px;color:' + THEME.textSecondary + ';white-space:pre-line';
     statusCard.appendChild(statsEl);
+
+    codBarBtn = document.createElement('button');
+    codBarBtn.type = 'button';
+    codBarBtn.style.cssText = 'display:block;width:100%;margin-top:4px;padding:3px 0 0;border:0;border-top:1px solid ' +
+      THEME.border + ';background:transparent;font:10.5px/1.35 system-ui,-apple-system,sans-serif;text-align:left;cursor:pointer';
+    codBarBtn.title = L('Нажмите для подробностей по дневным запросам NIE и Cod. Oper. (время Мадрида)', 'Click for Madrid daily NIE request & Cod. Oper. breakdown');
+    codDetailEl = document.createElement('div');
+    codDetailEl.style.cssText = 'display:none;margin-top:5px;padding:6px 8px;border:1px solid ' + THEME.border +
+      ';border-radius:5px;background:' + THEME.bgNested;
+    codBarBtn.onclick = () => {
+      codDetailOpen = !codDetailOpen;
+      renderCodBar();
+    };
+    statusCard.appendChild(codBarBtn);
+    statusCard.appendChild(codDetailEl);
     box.appendChild(statusCard);
 
     // заголовок секции панели (макет: небольшая прописная подпись с приглушённым цветом)
@@ -1474,6 +1963,11 @@
     stateEl.style.cssText = 'font-size:11.5px;font-weight:600;margin-top:2px;margin-bottom:2px';
     box.appendChild(stateEl);
 
+    resumePauseBtn = mkBtn(L('▶ Возобновить проверку', '▶ Resume Checking'), 'success');
+    resumePauseBtn.style.display = 'none';
+    resumePauseBtn.onclick = () => resumeAutoPause(false);
+    box.appendChild(resumePauseBtn);
+
     runBtn = mkBtn(L('Запустить проверку', 'Start Checking'), 'primary');
     runBtn.onclick = () => {
       // v9.3: останавливает ЛЮБОЙ бесконечный цикл — ритм или форсаж
@@ -1484,10 +1978,10 @@
         status(L('⚙️ Сначала заполни свои данные', '⚙️ Please fill in your personal details first'), THEME.warning);
         openOnly(settingsForm);
       } else {
-        const start = /\/citar\?p=/.test(location.href) ? location.href : DEFAULT_START;
+        const start = isCitarStartUrl(location.href) ? location.href : DEFAULT_START;
         SS.set('on', '1'); SS.set('startUrl', start);
         SS.del('nextAt'); SS.del('found'); SS.del('once');
-        SS.del('step');
+        SS.del('step'); SS.del('autoPausedAt'); SS.del('sniperSlot'); SS.del('waitKind'); SS.del('viaRefresh');
         if (boostMode()) SS.set('boostRun', '1'); // галочка стоит — старт сразу в форсаже
         resetErrors();
         // версия в записи CONFIG — по журналу видно, какая версия работала в отрезок
@@ -1507,10 +2001,10 @@
         return;
       }
       const start = SS.get('startUrl') ||
-        (/\/citar\?p=/.test(location.href) ? location.href : DEFAULT_START);
+        (isCitarStartUrl(location.href) ? location.href : DEFAULT_START);
       SS.set('startUrl', start);
       SS.del('nextAt'); SS.del('found');
-      SS.del('step');
+      SS.del('step'); SS.del('autoPausedAt'); SS.del('sniperSlot'); SS.del('waitKind');
       waiting = false; stopped = false;
       if (rhythmOn() || boostRun()) SS.del('once');
       else SS.set('once', '1'); // ничего не идёт: ровно один цикл до вердикта
@@ -1699,17 +2193,19 @@
       ['phone', L('Телефон (без +34)', 'Phone (9 digits, without +34)')],
       ['email', 'Email'],
     ];
+    const normDocType = (v) => {
+      const up = String(v || 'NIE').trim().toUpperCase();
+      return (up === 'PASSPORT' || up === 'DNI') ? up : 'NIE';
+    };
     const inputs = {};
     for (const [key, label] of fields) {
       inputs[key] = key === 'docType'
-        ? mkSelect(settingsForm, label, ['NIE', 'PASSPORT'],
-            (DATA.docType || 'NIE') === 'PASSPORT' ? 'PASSPORT' : 'NIE')
+        ? mkSelect(settingsForm, label, ['NIE', 'PASSPORT', 'DNI'], normDocType(DATA.docType))
         : mkField(settingsForm, label, DATA[key] || ''); // v9.2: подпись над полем
     }
     const saveDataBtn = mkBtn(L('Сохранить данные', 'Save Personal Details'), 'success');
     // v9.3: активна, только когда хоть одно поле разошлось с сохранёнными
     // данными (docType сравниваем в той же нормализации, что и сохранение)
-    const normDocType = (v) => ((v || 'NIE').toUpperCase() === 'PASSPORT' ? 'PASSPORT' : 'NIE');
     function dataDirty() {
       for (const [key] of fields) {
         let v = String(inputs[key].value).trim();
@@ -1719,11 +2215,14 @@
       return false;
     }
     function updateSaveDataBtn() { setDim(saveDataBtn, !dataDirty()); }
-    for (const [key] of fields) inputs[key].addEventListener('input', updateSaveDataBtn);
+    for (const [key] of fields) {
+      inputs[key].addEventListener('input', updateSaveDataBtn);
+      inputs[key].addEventListener('change', updateSaveDataBtn);
+    }
     updateSaveDataBtn(); // при создании: ничего не меняли — погашена
     saveDataBtn.onclick = () => {
       for (const [key] of fields) DATA[key] = inputs[key].value.trim();
-      DATA.docType = (DATA.docType || 'NIE').toUpperCase() === 'PASSPORT' ? 'PASSPORT' : 'NIE';
+      DATA.docType = normDocType(DATA.docType);
       store.set('ck_data', JSON.stringify(DATA));
       updateSaveDataBtn(); // поля = данные → кнопка гаснет
       setFormOpen(settingsForm, false);
@@ -1751,7 +2250,53 @@
       searchForm.appendChild(row);
     }
 
-    // офис проверять переехал на главную панель (v9.0) — тут только услуги и Cl@ve
+    // Блок снайпера по Мадриду (для Gestión Migratoria / гибридного режима Huellas + Gestión Migratoria)
+    const sniperBox = document.createElement('div');
+    sniperBox.style.cssText = 'margin-top:8px;padding-top:7px;border-top:1px solid ' + THEME.border;
+    const sniperLab = document.createElement('div');
+    sniperLab.style.cssText = 'font-size:11px;font-weight:600;color:' + THEME.textSecondary;
+    sniperLab.textContent = L('🎯 Часы снайпера по Мадриду (ЧЧ:ММ):', '🎯 Madrid Sniper Hours for Gestión Migratoria (HH:MM):');
+    sniperBox.appendChild(sniperLab);
+    const sniperInp = document.createElement('input');
+    sniperInp.value = DATA.sniperTimes != null ? DATA.sniperTimes : DEFAULT_SNIPER_TIMES;
+    sniperInp.placeholder = DEFAULT_SNIPER_TIMES;
+    sniperInp.style.cssText = inputCss;
+    sniperBox.appendChild(sniperInp);
+    const sniperHint = document.createElement('div');
+    sniperHint.style.cssText = 'margin-top:4px;font-size:10px;line-height:1.35;color:' + THEME.textSecondary;
+    sniperBox.appendChild(sniperHint);
+    searchForm.appendChild(sniperBox);
+
+    const pauseCodRow = document.createElement('label');
+    pauseCodRow.style.cssText = checkRowCss + ';margin-top:6px';
+    const pauseCodCb = document.createElement('input');
+    pauseCodCb.type = 'checkbox';
+    pauseCodCb.checked = DATA.pauseOnCodOper !== false;
+    pauseCodCb.style.cssText = 'margin:1px 0 0';
+    pauseCodRow.appendChild(pauseCodCb);
+    pauseCodRow.appendChild(document.createTextNode(L(
+      'Пауза до 00:00 Мадрид при дневном лимите Cod. Oper. (вне снайпера/Cl@ve)',
+      'Pause unscheduled non-Cl@ve checks until 00:00 Madrid on Cod. Oper.'
+    )));
+    searchForm.appendChild(pauseCodRow);
+
+    function renderSniperControls() {
+      const hasTarj = tramChecks.tarjetas && tramChecks.tarjetas.checked;
+      const otherCount = TRAMITES.filter((t) => t.key !== 'tarjetas' && tramChecks[t.key].checked).length;
+      sniperBox.style.display = hasTarj ? 'block' : 'none';
+      if (hasTarj) {
+        sniperHint.textContent = otherCount > 0
+          ? L(
+              'Гибридный режим: другие услуги проверяются по ритму, а Gestión Migratoria стреляет строго в эти часы Мадрида (пусто = обычное чередование).',
+              'Hybrid mode: other services run on schedule while Gestión Migratoria fires at these exact Madrid drop hours (empty = normal rotation).'
+            )
+          : L(
+              'Проверяет Gestión Migratoria только в эти часы Мадрида и ждёт между окнами, сберегая дневной лимит NIE (пусто = обычный ритм).',
+              'Checks Gestión Migratoria only at these Madrid hours and sleeps between windows to save daily NIE attempts (empty = normal rhythm).'
+            );
+      }
+    }
+    renderSniperControls();
 
     // Способ входа — взаимоисключающий выбор. Сертификат возможен только
     // внутри Cl@ve, поэтому отдельного состояния «сертификат без Cl@ve» нет.
@@ -1823,6 +2368,19 @@
     applicantHint.style.cssText = 'margin:3px 0 0;font-size:10px;line-height:1.35;color:' + THEME.textSecondary;
     applicantHint.textContent = L('Данные заявителя скрипт возьмёт из «👤 Изменить мои данные».', 'Applicant details will be filled from "Edit My Personal Details".');
     searchForm.appendChild(applicantHint);
+    const inPlaceRow = document.createElement('label');
+    inPlaceRow.style.cssText = checkRowCss + ';margin-top:6px';
+    const inPlaceCb = document.createElement('input');
+    inPlaceCb.type = 'checkbox';
+    inPlaceCb.checked = DATA.inPlaceClaveRefresh !== false;
+    inPlaceCb.style.cssText = 'margin:1px 0 0';
+    inPlaceRow.appendChild(inPlaceCb);
+    inPlaceRow.appendChild(document.createTextNode(L(
+      'Обновлять экран Cl@ve на месте (0 трат дневного лимита NIE)',
+      'In-place Cl@ve form refresh (spends 0 daily NIE attempts)'
+    )));
+    searchForm.appendChild(inPlaceRow);
+
     function renderApplicantHint() {
       applicantHint.style.display = (claveRadio.checked && otherRadio.checked) ? 'block' : 'none';
     }
@@ -1833,6 +2391,7 @@
       applicantTitle.style.display = usingClave ? 'block' : 'none';
       selfRow.style.display = usingClave ? 'flex' : 'none';
       otherRow.style.display = usingClave ? 'flex' : 'none';
+      inPlaceRow.style.display = usingClave ? 'flex' : 'none';
       renderApplicantHint();
       if (!usingClave) certCb.checked = false;
     }
@@ -1843,13 +2402,19 @@
     function searchDirty() {
       for (const t of TRAMITES)
         if (tramChecks[t.key].checked !== (DATA.tramites || []).includes(t.key)) return true;
+      if (tramChecks.tarjetas.checked && sniperInp.value.trim() !== String(DATA.sniperTimes || '').trim()) return true;
+      if (pauseCodCb.checked !== (DATA.pauseOnCodOper !== false)) return true;
       if (claveRadio.checked !== !!DATA.useClave) return true;
       if (claveRadio.checked && certCb.checked !== !!DATA.claveCert) return true;
       if (claveRadio.checked && otherRadio.checked !== (DATA.copyFromClave === false)) return true;
+      if (claveRadio.checked && inPlaceCb.checked !== (DATA.inPlaceClaveRefresh !== false)) return true;
       return false;
     }
     function updateSaveSearchBtn() { setDim(saveSearchBtn, !searchDirty()); }
-    for (const t of TRAMITES) tramChecks[t.key].addEventListener('change', updateSaveSearchBtn);
+    for (const t of TRAMITES) tramChecks[t.key].addEventListener('change', () => { renderSniperControls(); updateSaveSearchBtn(); });
+    sniperInp.addEventListener('input', updateSaveSearchBtn);
+    pauseCodCb.addEventListener('change', updateSaveSearchBtn);
+    inPlaceCb.addEventListener('change', updateSaveSearchBtn);
     sinClaveRadio.addEventListener('change', () => { renderClaveControls(); updateSaveSearchBtn(); });
     claveRadio.addEventListener('change', () => { renderClaveControls(); updateSaveSearchBtn(); });
     certCb.addEventListener('change', updateSaveSearchBtn);
@@ -1858,12 +2423,26 @@
     otherRadio.addEventListener('change', onApplicantChange);
     updateSaveSearchBtn(); // при создании: ничего не меняли — погашена
     saveSearchBtn.onclick = () => {
+      if (tramChecks.tarjetas.checked) {
+        const normSniper = normalizeSniperTimes(sniperInp.value);
+        if (normSniper === null) {
+          status(L('⚠️ Часы снайпера пиши в формате ЧЧ:ММ через запятую (напр. 09:01, 11:31, 14:01)', '⚠️ Write sniper hours as comma-separated HH:MM (e.g. 09:01, 11:31, 14:01)'), '#ff8888');
+          return;
+        }
+        DATA.sniperTimes = normSniper;
+        sniperInp.value = normSniper;
+      }
+      DATA.pauseOnCodOper = pauseCodCb.checked;
       DATA.tramites = TRAMITES.filter((t) => tramChecks[t.key].checked).map((t) => t.key);
       DATA.useClave = claveRadio.checked;
       DATA.claveCert = DATA.useClave && certCb.checked;
-      if (DATA.useClave) DATA.copyFromClave = selfRadio.checked;
-      if (!DATA.tramites.length) { DATA.tramites = ['huellas']; tramChecks.huellas.checked = true; }
+      if (DATA.useClave) {
+        DATA.copyFromClave = selfRadio.checked;
+        DATA.inPlaceClaveRefresh = inPlaceCb.checked;
+      }
+      if (!DATA.tramites.length) { DATA.tramites = ['huellas']; tramChecks.huellas.checked = true; renderSniperControls(); }
       store.set('ck_data', JSON.stringify(DATA));
+      localStorage.removeItem('ck_sniperState'); // пересчитать окна снайпера под новые часы
       updateSaveSearchBtn(); // галочки = данные → кнопка гаснет
       SS.del('tramIdx'); // начать чередование с первой отмеченной
       setFormOpen(searchForm, false);
@@ -2346,13 +2925,74 @@
     return null;
   }
   function setSelectByText(sel, text) {
-    if (!sel) return false;
-    const t = text.trim().toUpperCase();
+    if (!sel || !text || !String(text).trim()) return false;
+    const t = deaccent(String(text).trim());
     for (const o of sel.options)
-      if (o.text.trim().toUpperCase() === t) { sel.value = o.value; sel.dispatchEvent(new Event('change',{bubbles:true})); return true; }
+      if (deaccent(o.text.trim()) === t) { sel.value = o.value; sel.dispatchEvent(new Event('change', { bubbles: true })); return true; }
     for (const o of sel.options)
-      if (o.text.trim().toUpperCase().startsWith(t)) { sel.value = o.value; sel.dispatchEvent(new Event('change',{bubbles:true})); return true; }
+      if (deaccent(o.text.trim()).startsWith(t)) { sel.value = o.value; sel.dispatchEvent(new Event('change', { bubbles: true })); return true; }
     return false;
+  }
+
+  // Авто-закрытие плашки cookies ICP, чтобы она не перекрывала кнопки внизу экрана
+  function dismissCookieBanner() {
+    if (/(?:^|;\s*)viewed_cookie_policy=/.test(document.cookie)) return false;
+    const btn = document.querySelector('#cookie-law-info-bar #cookie_action_close_header');
+    if (!btn || !btn.getClientRects().length) return false;
+    const st = getComputedStyle(btn);
+    if (st.visibility === 'hidden' || st.display === 'none') return false;
+    if (!recently('cookieBanner', 5000)) {
+      btn.click();
+      return true;
+    }
+    return false;
+  }
+
+  // Извлечение публичного номера последнего лота готовых карт TIE («último lote recibido ... es el 2026/209»)
+  function extractLastLot(text) {
+    const norm = deaccent(String(text || '')).toLowerCase().replace(/\s+/g, ' ');
+    const marker = 'ultimo lote recibido en la oficina seleccionada es el ';
+    const idx = norm.indexOf(marker);
+    if (idx === -1) return '';
+    const rest = norm.slice(idx + marker.length);
+    const m = rest.match(/^(\d+)(?:\/(\d+))?/);
+    if (!m) return '';
+    return m[2] ? (m[1] + '/' + m[2]) : m[1];
+  }
+
+  // Распознавание поля капчи, календарной сетки слотов и номера подтверждённой записи (justificante)
+  function isVisibleEl(el) {
+    if (!el || !el.isConnected || !el.getClientRects().length) return false;
+    const s = getComputedStyle(el);
+    return s.visibility !== 'hidden' && s.visibility !== 'collapse' && s.display !== 'none';
+  }
+  function findCaptchaInput() {
+    const direct = [...document.querySelectorAll(
+      '#comp19_captcha input#captcha, input#captcha, input[name*="captcha" i], input[id*="captcha" i]'
+    )].find((el) => isVisibleEl(el) && !el.disabled);
+    if (direct) return direct;
+    const excludedIds = new Set(['txtIdCitado', 'txtDesCitado', 'txtAnnoCitado', 'txtTelefonoCitado', 'emailUNO', 'emailDOS']);
+    return [...document.querySelectorAll('input[type=text]')].find((i) => {
+      if (!isVisibleEl(i) || i.disabled || excludedIds.has(i.id)) return false;
+      if (/sms/i.test((i.id || '') + ' ' + (i.name || ''))) return false;
+      return /texto|captcha|imagen/i.test((i.placeholder || '') + ' ' + (i.id || '') + ' ' + (i.name || ''));
+    }) || null;
+  }
+  function hasCaptchaPrompt() {
+    if (findCaptchaInput()) return true;
+    if ([...document.querySelectorAll('img[src*="captcha" i]')].some(isVisibleEl)) return true;
+    const txt = document.body ? document.body.innerText : '';
+    return /\bcaptcha\b|c[oó]digo\s+de\s+la\s+imagen/i.test(txt);
+  }
+  function hasCalendarLayout() {
+    return ['#VistaMapa_Datatable', '#CitaMAP_HORAS', '#datepicker.hasDatepicker', '.ui-datepicker']
+      .some((sel) => [...document.querySelectorAll(sel)].some(isVisibleEl)) ||
+      [...document.querySelectorAll('a[onclick*="confirmarHueco"]')].some(isVisibleEl);
+  }
+  function hasConfirmedJustificante(text) {
+    const m = /N\s*[º°o]?\s*\.?\s*de\s+justificante\s+de\s+(?:la\s+)?cita\s*:?\s*([A-Z0-9-]{5,64})(?![A-Za-z0-9-])/i
+      .exec(String(text || ''));
+    return !!(m && /\d/.test(m[1]) && m[1] === m[1].toUpperCase());
   }
   function fill(el, val) {
     if (!el) return false;
@@ -2439,17 +3079,26 @@
     }
     return false;
   }
+  const BLOCK_PHRASES_F5 = [
+    'requested url was rejected',
+    'support id',
+    'request rejected',
+    'access denied',
+    'intrusion prevention triggered',
+    'attempt to access the internet resource is blocked',
+  ];
   function isBlocked() {
+    if (hasCaptchaPrompt()) return false; // страница капчи при записи — НЕ WAF-блок
     const t = document.body ? document.body.innerText.toLowerCase() : '';
-    return t.includes('requested url was rejected') || t.includes('support id') ||
-           t.includes('too many request');
+    if (t.includes('too many request') || t.includes('demasiadas solicitudes')) return true;
+    return BLOCK_PHRASES_F5.some((m) => t.includes(m));
   }
   // какой именно блок — короткая метка для журнала (полностью — в README):
-  // F5 = «requested URL was rejected», 429 = «too many requests»
+  // F5 = «requested URL was rejected» / WAF, 429 = «too many requests» / «demasiadas solicitudes»
   function blockKind() {
     const t = document.body ? document.body.innerText.toLowerCase() : '';
-    if (t.includes('too many request')) return '429';
-    if (t.includes('requested url was rejected') || t.includes('support id')) return 'F5';
+    if (t.includes('too many request') || t.includes('demasiadas solicitudes')) return '429';
+    if (BLOCK_PHRASES_F5.some((m) => t.includes(m))) return 'F5';
     return '';
   }
   // ближайший кликабельный предок (ссылка/кнопка/onclick), иначе сам элемент
@@ -2503,9 +3152,25 @@
     const pool = visible.length ? visible : cands;
     return pool.find((b) => b.tagName === 'INPUT' || b.tagName === 'BUTTON') || pool[0];
   }
+  // На части экранов «no hay citas disponibles» вместо Volver рисуется Salir или
+  // form[action*="salirInicio"] #btnSubmit («Aceptar») — используем их для мягкого выхода
+  // внутри текущей сессии без жёсткого перезахода на стартовый URL.
+  function findExitNoCitasBtn() {
+    const v = findVolverBtn();
+    if (v) return { el: v, name: 'Volver' };
+    const salirInicio = [...document.querySelectorAll('form[action*="salirInicio"] #btnSubmit')]
+      .filter((el) => isVisibleEl(el) && !el.disabled && /^aceptar$/i.test((el.value || el.innerText || '').trim()));
+    if (salirInicio.length === 1) return { el: salirInicio[0], name: 'Aceptar' };
+    const salirBtns = [...document.querySelectorAll('button,input[type=submit],input[type=button],a,[role=button]')]
+      .filter((el) => isVisibleEl(el) && !el.disabled && /^salir\b/i.test((el.value || el.innerText || '').trim()));
+    if (salirBtns.length === 1) return { el: salirBtns[0], name: 'Salir' };
+    return null;
+  }
   function onNoCitasVerdict() {
     const t = document.body ? document.body.innerText.toLowerCase() : '';
-    return t.includes('no hay citas disponibles') || t.includes('no hay suficientes citas');
+    return t.includes('no hay citas disponibles') ||
+           t.includes('no hay suficientes citas') ||
+           t.includes('no existen citas disponibles');
   }
 
   // ---------- watchdog'и: незнакомая страница и застрявшая доводка ----------
@@ -2518,7 +3183,7 @@
     if (name !== lastKnownStep) { lastKnownStep = name; lastProgressAt = Date.now(); }
   }
   function watchdog() {
-    if (!driving() || waiting || stopped || alertTimer) return;
+    if (!driving() || waiting || stopped || alertTimer || isAutoPaused()) return;
     const age = (Date.now() - pageLoadedAt) / 1000;
     if (!recognizedOnce && age > CONFIG.unknownAfterSec) {
       // незнакомая страница (недогрузилась? капча? новая вёрстка?) — fail-safe
@@ -2568,7 +3233,11 @@
     if (pageTranslated()) return;
     // v9.4: schedulePending — пауза из самого расписания (см. комментарий
     // там): «назад» из кэша больше не обходит отсчёт после блока/вердикта.
-    if (!forcingStep && (stopped || waiting || schedulePending())) return;
+    if (!forcingStep && (stopped || waiting || schedulePending() || isAutoPaused())) return;
+
+    if ((driving() || foundMode() || forcingStep) && dismissCookieBanner()) {
+      // дали баннеру cookies закрыться; продолжаем чтение страницы дальше
+    }
 
     if (isBlocked()) {
       noteStep('blocked');
@@ -2582,9 +3251,11 @@
         const now = Date.now();
         const chained = getLastBlockAt() && (now - getLastBlockAt() < CONFIG.blockDecayMin * 60000);
         const blocks = chained ? getBlocks() + 1 : 1;
+        const kind = blockKind();
+        if (kind === '429') bump429Penalty();
         setBlocks(blocks);
         setLastBlockAt(now);
-        recordResult('WAF_BLOCKED', blockKind()); // помечаем тип: F5 WAF или 429 «too many requests»
+        recordResult('WAF_BLOCKED', kind); // помечаем тип: F5 WAF или 429 «too many requests»
         bumpTodayBlocks(); // статистика «блоков за сегодня» (v9.1)
         recordHit(); // блокированная попытка тоже обращение к сайту — учитываем в окне
         if (blocks >= CONFIG.maxConsecutiveBlocks) {
@@ -2592,7 +3263,8 @@
         } else {
           const idx = Math.min(blocks - 1, CONFIG.backoffMin.length - 1);
           scheduleNext(CONFIG.backoffMin[idx] * 60000,
-            L('WAF-блок №' + blocks + ', пауза ' + CONFIG.backoffMin[idx] + ' мин', 'WAF block #' + blocks + ', pause ' + CONFIG.backoffMin[idx] + ' min'));
+            L('WAF-блок №' + blocks + ', пауза ' + CONFIG.backoffMin[idx] + ' мин', 'WAF block #' + blocks + ', pause ' + CONFIG.backoffMin[idx] + ' min'),
+            { exactDelay: true });
           fireAlert('error', L('WAF-блок №' + blocks + ', пауза ' + CONFIG.backoffMin[idx] + ' мин', 'WAF block #' + blocks + ', pause ' + CONFIG.backoffMin[idx] + ' min'));
         }
       } else {
@@ -2602,19 +3274,22 @@
       return;
     }
 
-    // Сессия сайта протухла между проверками («Su sesión ha caducado») —
+    // Сессия сайта протухла между проверками («Su sesión ha caducado» / «Sesión caducada») —
     // это не поломка: просто начинаем проверку с первой страницы
     const earlyText = document.body.innerText.toLowerCase();
-    if (earlyText.includes('sesión ha caducado') || earlyText.includes('sesion ha caducado')) {
+    if (earlyText.includes('sesión ha caducado') || earlyText.includes('sesion ha caducado') ||
+        earlyText.includes('sesión caducada') || earlyText.includes('sesion caducada')) {
       noteStep('caducada');
       if (!driving()) {
         // v8.1: проверка не идёт — не кликаем сами; раньше молча жал Aceptar
         if (!recently('caducada', 5000)) status(L('Сессия протухла — нажми Aceptar сама (проверка выключена)', 'Session expired — click Aceptar manually (checker is off)'), '#ffcc66');
         return;
       }
+      SS.del('activeTramKey'); SS.del('activeOfficeKey'); SS.del('viaRefresh');
       const n = parseInt(SS.get('caducada') || '0', 10) + 1;
       SS.set('caducada', String(n));
       if (n > 3) {
+        if (SS.get('sniperSlot')) noteSniperFailure();
         // рестарт не помогает — не зацикливаемся, пробуем позже
         if (onceOnly()) { SS.del('once'); checkerStop(L('⚠️ Сессия не восстанавливается — разовая проверка остановлена', '⚠️ Session recovery failed — single check stopped')); return; }
         recordResult('SESSION_LOOP');
@@ -2649,15 +3324,65 @@
       return;
     }
 
+    // HTTP 500 Internal Server Error / 502 Bad Gateway / 503 Service Unavailable /
+    // 504 Gateway Time-out / 408 Request Timeout (Apache/прокси ошибки сервера).
+    // Не считаем экраном ожидания входа Cl@ve (чтобы не звать человека ложной тревогой)
+    // и не бьёмся мгновенными рестартами (чтобы не словить 429): тихо планируем следующую проверку.
+    // В открытом 15-минутном окне снайпера делаем до 4 быстрых повторов (20–35 с), чтобы пиковая
+    // перегрузка сервера в 09:01 не сорвала проверку окна.
+    if (driving() && (
+        (earlyText.includes('bad gateway') && earlyText.includes('proxy server')) ||
+        (earlyText.includes('internal server error') && earlyText.includes('server encountered an internal error')) ||
+        (earlyText.includes('service unavailable') && earlyText.includes('temporarily unable')) ||
+        earlyText.includes('500 internal server error') ||
+        earlyText.includes('error interno del servidor') ||
+        earlyText.includes('502 bad gateway') ||
+        earlyText.includes('503 service unavailable') ||
+        earlyText.includes('servicio no disponible') ||
+        earlyText.includes('504 gateway time-out') ||
+        earlyText.includes('gateway timeout') ||
+        earlyText.includes('error de puerta de enlace') ||
+        earlyText.includes('408 request timeout'))) {
+      noteStep('badgateway');
+      claveWaitSince = 0; SS.del('clavePending'); // сбрасываем ложное «жду Cl@ve»
+      SS.del('activeTramKey'); SS.del('viaRefresh');
+      if (onceOnly()) {
+        SS.del('once');
+        checkerStop(L('⚠️ Ошибка сервера сайта (500/502/503) — разовая проверка остановлена', '⚠️ Server HTTP Error (500/502/503) — single check stopped'));
+        return;
+      }
+      resetTransient();
+      const httpCode = (earlyText.includes('500') || earlyText.includes('internal server error') || earlyText.includes('error interno del servidor')) ? '500 Internal Server Error'
+        : (earlyText.includes('503') || earlyText.includes('service unavailable') || earlyText.includes('servicio no disponible')) ? '503 Service Unavailable'
+        : 'Bad Gateway (502/504/408)';
+      recordResult('SITE_ERROR', httpCode);
+      recordHit(); // учитываем попытку в скользящем окне, чтобы не вызвать 429
+      if (dueSniperSlot() !== null && noteSniperFailure()) {
+        const fastSniperRetryMs = Math.round((20 + Math.random() * 15) * 1000);
+        scheduleNext(fastSniperRetryMs,
+          L('🎯 Ошибка ' + httpCode + ' в окне снайпера — повтор через ~25 с', '🎯 ' + httpCode + ' in sniper window — retrying in ~25s'),
+          { exactDelay: true });
+        return;
+      }
+      const gwDelay = Math.max(jitteredDelayMs(), 90000); // по расписанию ритма (но не раньше 90 с)
+      scheduleNext(gwDelay, L('Ошибка сервера (' + httpCode + '), жду следующую проверку', 'Server error (' + httpCode + '), waiting for next check'));
+      return;
+    }
+
     // Внутренняя ошибка сайта («Se ha producido un error inesperado… inicia
-    // de nuevo el proceso», а с сентября — «error en el sistema… inténtelo
-    // de nuevo») — сайт сам просит начать заново.
+    // de nuevo el proceso», «error en el sistema… inténtelo de nuevo», либо
+    // ошибка проверки сертификата @firma / dssAfirmaVerifyCertificate).
     // Лесенка: мгновенный рестарт ×3 → повторы раз в 7 мин ×3 → стоп с голосом.
-    if (earlyText.includes('error inesperado') ||
+    const certVerifyErr = earlyText.includes('dssafirmaverifycertificate') ||
+      (earlyText.includes('error al validar el certificado') && (earlyText.includes('saml') || earlyText.includes('@firma')));
+    if (certVerifyErr ||
+        earlyText.includes('error inesperado') ||
         earlyText.includes('error en el sistema') ||
         earlyText.includes('inténtelo de nuevo') ||
         earlyText.includes('intentelo de nuevo')) {
       noteStep('siteerror');
+      claveWaitSince = 0; SS.del('clavePending');
+      SS.del('activeTramKey'); SS.del('viaRefresh');
       if (!driving()) {
         if (!recently('siteerr', 5000)) status(L('⚠️ Сайт: внутренняя ошибка — нажми Aceptar', '⚠️ Site internal error — click Aceptar'), '#ffcc66');
         return;
@@ -2665,7 +3390,10 @@
       const n = parseInt(SS.get('siteerr') || '0', 10) + 1;
       SS.set('siteerr', String(n));
       if (n > 3) {
-        softFail('SITE_ERROR', L('Сайт: внутренняя ошибка не уходит', 'Site internal error persists'));
+        if (SS.get('sniperSlot')) noteSniperFailure();
+        softFail('SITE_ERROR', certVerifyErr
+          ? L('Ошибка проверки сертификата (@firma)', 'Certificate verification error (@firma)')
+          : L('Сайт: внутренняя ошибка не уходит', 'Site internal error persists'));
         return;
       }
       recordResult('SITE_ERROR', L('мгновенный рестарт №' + n, 'instant restart #' + n));
@@ -2677,18 +3405,18 @@
       return;
     }
 
-    // ЭКРАН ПОСЛЕ ФИНАЛА — «CITA CONFIRMADA»: сита подтверждена, бронь
-    // завершена (впервые дошли до него 29.09 на бете recogida — раньше
-    // watchdog считал его «незнакомой страницей» и зовал голосом на помощь).
-    // Ничего не кликаем: justificante с номером записи остаётся человеку.
-    if (earlyText.includes('cita confirmada')) {
+    // ЭКРАН ПОСЛЕ ФИНАЛА — «CITA CONFIRMADA» или «Nº de Justificante de cita»:
+    // сита подтверждена, бронь завершена.
+    // Ничего не кликаем и сам код justificante в журнал не пишем (приватность):
+    // страница с номером записи остаётся человеку.
+    if (earlyText.includes('cita confirmada') || hasConfirmedJustificante(document.body.innerText)) {
       noteStep('confirmada');
       if (foundMode() || driving()) {
         if (!recently('confirmada', 30000)) {
           stopAlertLoop();
           recordResult('SLOTS_CONFIRMED', currentTramite().key); // строка 41 симв. — в бюджете ~40
           SS.del('found'); SS.del('on'); SS.del('once'); SS.del('boostRun');
-          SS.del('clavePending');
+          SS.del('clavePending'); SS.del('autoPausedAt'); SS.del('sniperSlot');
           waiting = false; stopped = true;
           sendBeat(); // сторожу: выключились осознанно, не зови
           status(L('✅ СИТА ПОДТВЕРЖДЕНА — всё готово! Номер записи (justificante) на странице', '✅ APPOINTMENT CONFIRMED — all done! Your confirmation (justificante) is on the page'), '#7CFC00');
@@ -2771,39 +3499,48 @@
         if (driving()) checkerStop(L('⚠️ Первый экран зациклился — проверка остановлена', '⚠️ First screen looped — checking stopped'), 'unknown');
         return;
       }
-      // v9.22: ровно один выбранный офис — ищем точечно (вердикт «нет сит»
-      // сайт отдаёт сразу после формы); пусто (провинция) или 2+ — ищем
-      // CUALQUIER: один заход покрывает все выбранные офисы
-      const selOffices = selectedOffices();
-      const wantKey = selOffices.length === 1 ? selOffices[0].key : 'CUALQUIER';
+      // v9.22 + Recogida multi-office: ровно один выбранный офис — ищем точечно;
+      // для Recogida при 2+ офисах перебираем выбранные офисы по очереди (т.к. под
+      // Cualquier oficina услуга Recogida на ICP не выдаётся); иначе — CUALQUIER.
+      const curTram = currentTramite();
+      const wantSel = wantedOfficeSelection(curTram.key, false);
+      const wantKey = wantSel.key;
       const wantOffice = findOption(sede, [wantKey]);
       if (!wantOffice) {
-        softFail('OFFICE_MISSING', selOffices.length === 1 ? selOffices[0].short : 'CUALQUIER');
+        softFail('OFFICE_MISSING', wantSel.office ? wantSel.office.short : 'CUALQUIER');
         return;
       }
       if (sede.value !== wantOffice.value) {
-        status(L('Выбираю офис: ', 'Selecting office: ') + (selOffices.length === 1 ? selOffices[0].label : 'Cualquier oficina'));
+        status(L('Выбираю офис: ', 'Selecting office: ') + (wantSel.office ? wantSel.office.label : 'Cualquier oficina'));
         selectOption(sede, wantOffice);
         return; // следующий тик проверит список услуг
       }
-      const tram = findTramite(currentTramite().keyword);
+      const tram = findTramite(curTram.keyword);
       if (!tram) {
         // список услуг перестраивается после выбора офиса — даём ему до 8 секунд
         if (!tramMissingSince) { tramMissingSince = Date.now(); return; }
         if (Date.now() - tramMissingSince < 8000) return;
         // услуги нет и после ожидания — это ошибка, о которой надо знать
-        softFail('TRAMITE_MISSING', L('Услуга «' + currentTramite().key + '» не найдена в списке', 'Service "' + currentTramite().key + '" not found in dropdown'));
+        const missingMsg = (curTram.key === 'recogida' && wantKey === 'CUALQUIER')
+          ? L('Для Recogida выбери конкретный офис выдачи карты в «Офисы» (на Cualquier услуга недоступна)',
+              'For Recogida (card pickup), select your specific pickup office in "Office Selection" (not offered under Cualquier)')
+          : L('Услуга «' + curTram.key + '» не найдена в списке', 'Service "' + curTram.key + '" not found in dropdown');
+        softFail('TRAMITE_MISSING', missingMsg);
         return;
       }
       tramMissingSince = 0;
       if (tram.sel.value !== tram.opt.value) {
-        status(L('Выбираю услугу (', 'Selecting service (') + currentTramite().key + ')…');
+        status(L('Выбираю услугу (', 'Selecting service (') + curTram.key + ')…');
         selectOption(tram.sel, tram.opt);
         return; // дать сайту «устаканиться» перед сабмитом
       }
       if (tram && tram.sel.value === tram.opt.value) {
         if (!recently('aceptar', 5000)) {
           status(L('Жму «Aceptar»…', 'Clicking "Aceptar"…'));
+          if (curTram.key === 'recogida') wantedOfficeSelection('recogida', true);
+          SS.set('activeTramKey', curTram.key);
+          SS.set('activeOfficeKey', wantKey);
+          SS.del('lastLot');
           noteP1Submit();
           clickBtn('#btnAceptar', 'aceptar');
         }
@@ -2811,7 +3548,7 @@
       return;
     }
 
-    // Слотов нет. «no hay citas disponibles» — это ВЕРДИКТ сайта, слотов нет,
+    // Слотов нет. «no hay citas disponibles» / «no existen citas disponibles» — это ВЕРДИКТ сайта, слотов нет,
     // независимо от того, есть на странице форма или нет. На авторизованной
     // Cl@ve-странице сайт пишет «no hay citas» И показывает форму, НО подпись у неё
     // «Si desea consultar o anular una cita, rellene…» — это форма посмотреть/
@@ -2820,7 +3557,8 @@
     // и получал 0017. Теперь: увидели «no hay citas» → «сит нет», форму не трогаем.
     const bodyText = document.body.innerText.toLowerCase();
     if (bodyText.includes('no hay citas disponibles') ||
-        bodyText.includes('no hay suficientes citas')) {
+        bodyText.includes('no hay suficientes citas') ||
+        bodyText.includes('no existen citas disponibles')) {
       noteStep('nocitas');
       SS.del('certLoops'); // вердикт получен — cert-цикл закончен (v9.25.1)
       if (foundMode() && driving()) {
@@ -2837,11 +3575,13 @@
         // ждать обычный ритм — упустить окно возврата (интервал — в настройках ритма)
         const lostRetry = (RUN.lostRetryMinSec +
           Math.random() * (RUN.lostRetryMaxSec - RUN.lostRetryMinSec)) * 1000;
-        scheduleNext(lostRetry, L('Слоты сорвались (' + currentTramite().key + ') · 🔁 сразу перепроверяю', 'Slots lost (' + currentTramite().key + ') · 🔁 retrying immediately'));
+        scheduleNext(lostRetry,
+          L('Слоты сорвались (' + currentTramite().key + ') · 🔁 сразу перепроверяю', 'Slots lost (' + currentTramite().key + ') · 🔁 retrying immediately'),
+          { exactDelay: true });
         return;
       }
       if (driving()) {
-        // Клик Volver не перезагрузил страницу? (volverAt жив ТОЛЬКО если boot()
+        // Клик Volver/Salir не перезагрузил страницу? (volverAt жив ТОЛЬКО если boot()
         // не выполнялся — при реальной навигации boot() его сносит.) Даём странице
         // 2.5 с на выгрузку, потом перепробуем кнопку (до 3 раз) и уходим в
         // обычный перезаход. Без этого зависший Volver молча сжигал бы проверки.
@@ -2849,12 +3589,12 @@
         if (vAt) {
           if (Date.now() - vAt < 2500) return; // страница ещё может выгружаться
           const n = parseInt(SS.get('volverTries') || '0', 10) + 1;
-          const btn = findVolverBtn();
-          if (n <= 3 && btn) {
-            status(L('↩️ Volver не сработал, пробую снова (№' + n + ')…', '↩️ Volver did not navigate, retrying (#' + n + ')…'), '#ffd27f');
+          const exitCtrl = findExitNoCitasBtn();
+          if (n <= 3 && exitCtrl) {
+            status(L('↩️ ' + exitCtrl.name + ' не сработал, пробую снова (№' + n + ')…', '↩️ ' + exitCtrl.name + ' did not navigate, retrying (#' + n + ')…'), '#ffd27f');
             SS.set('volverTries', String(n));
             SS.set('volverAt', String(Date.now()));
-            btn.click();
+            exitCtrl.el.click();
           } else { // кнопки нет или 3 попытки впустую — полный перезаход
             SS.del('volverAt'); SS.del('volverTries'); SS.del('viaVolver');
             SS.set('volverMiss', '1'); // в журнале следующего вердикта будет ↪
@@ -2864,31 +3604,38 @@
         }
         resetTransient(); // гасим сиюминутные ошибки; счётчик WAF-блоков — по времени
         SS.del('clavePending'); // проверка завершена — флаг Cl@ve не переживает её (v7.27)
-        const numM = document.body.innerText.match(/(\d{4})\s+Cod\.?\s*Oper/i);
+        const checkedTramKey = currentTramite().key;
+        const codCode = extractCodOper(document.body.innerText);
+        const wasSubmitted = SS.get('deepFill') === '1';
+        const wasSniper = !!SS.get('sniperSlot');
         const scr = document.querySelector('#txtIdCitado') ? L('форма', 'form') : 'Salir';
-        const depth = SS.get('deepFill') ? L('после данных', 'after details') : L('сразу', 'immediate'); // v9.5
+        const depth = wasSubmitted ? L('после данных', 'after details') : L('сразу', 'immediate'); // v9.5
         const where = officesShort(); // v9.5→9.22: офис/офисы этой проверки
-        const via = SS.get('viaVolver') ? '↩' : (SS.get('volverMiss') ? '↪' : '');
-        SS.del('viaVolver'); SS.del('volverMiss');
+        const lotInfo = SS.get('lastLot') ? (' · lote ' + SS.get('lastLot')) : '';
+        const via = SS.get('viaRefresh') ? '⟳' : SS.get('viaVolver') ? '↩' : (SS.get('volverMiss') ? '↪' : '');
+        SS.del('viaRefresh'); SS.del('viaVolver'); SS.del('volverMiss');
         recordHit(); // учли обращение к сайту в скользящем окне лимита
-        if (numM) { // 4-значный код = бот-блок, «нет сит» тут ложное
-          snapOnce('codeblock', numM[1] + ' ' + scr); // экран с кодом — в снимки
-          recordResult('CODE_BLOCK', numM[1] + ', ' + scr);
+        recordCodAttempt({ submitted: wasSubmitted, codCode, found: false, svc: checkedTramKey });
+        if (!codCode) decay429Penalty();
+        if (wasSniper) markSniperCompleted();
+        if (codCode) { // код Cod. Oper. = ограничение на NIE, «нет сит» тут может быть ложным
+          snapOnce('codeblock', codCode + ' ' + scr); // экран с кодом — в снимки
+          recordResult('CODE_BLOCK', codCode + ', ' + checkedTramKey + ', ' + scr);
         } else { // чистый «нет сит»
-          recordResult('NO_SLOTS', via + currentTramite().key + ', ' + depth + ', ' + where);
+          recordResult('NO_SLOTS', via + checkedTramKey + ', ' + depth + ', ' + where + lotInfo);
         }
         SS.del('deepFill'); // v9.5: вердикт записан — глубина израсходована
         nextTramite(); // следующий цикл — следующая отмеченная услуга
         if (rhythmOn() || boostRun()) {
           const delay = jitteredDelayMs(); // выставляет SS.lastGap, если это шаг серии
-          const why = L('Сит нет (', 'No slots (') + currentTramite().key + ')' +
+          const why = L('Сит нет (', 'No slots (') + checkedTramKey + lotInfo + ')' +
             (boostRun() ? L(' · 🔥 форсаж', ' · 🔥 boost') : SS.get('lastGap') ? ' · ' + SS.get('lastGap') : '');
           scheduleNext(delay, why);
         } else {
           // v9.0: «Проверить сейчас» обещал ОДИН цикл — вердикт получен, машина молчит
           SS.del('once');
           waiting = false; stopped = true;
-          status(L('✅ Разовая проверка завершена: ', '✅ Single check finished: ') + (numM ? L('бот-блок ', 'bot-block ') + numM[1] : L('сит нет', 'no slots')), '#7CFC00');
+          status(L('✅ Разовая проверка завершена: ', '✅ Single check finished: ') + (codCode ? ('Cod. Oper. ' + codCode) : (L('сит нет', 'no slots') + lotInfo)), '#7CFC00');
           renderState();
         }
       } else {
@@ -2914,6 +3661,9 @@
             startUrl: SS.get('startUrl') || DEFAULT_START,
             tramIdx: SS.get('tramIdx') || '0', ts: Date.now(),
             driver: onceOnly() ? 'once' : 'rhythm', // v9.0: чем вернуться — разовой или ритмом
+            boost: boostMode() ? '1' : '',
+            activeTramKey: SS.get('activeTramKey') || currentTramite().key,
+            activeOfficeKey: SS.get('activeOfficeKey') || wantedOfficeSelection(currentTramite().key, false).key,
           });
           localStorage.setItem('ck_claveResume', resumePayload);
           store.set('ck_claveResumeGM', resumePayload);
@@ -2961,12 +3711,17 @@
       }
     }
 
-    // ШАГ 2b — старый вариант: простая инфо-страница → Entrar
+    // ШАГ 2b — инфо-страница acInfo без Cl@ve (Gestión Migratoria / Recogida и др.) → Entrar
     if (document.querySelector('#btnEntrar') ||
-        [...document.querySelectorAll('input,button,a')].some((b) => /entrar/i.test(b.value || b.textContent || ''))) {
+        (cleanEndpoint() === 'acInfo' && [...document.querySelectorAll('input,button,a')].some((b) => /entrar/i.test(b.value || b.textContent || ''))) ||
+        [...document.querySelectorAll('input,button,a')].some((b) => /^entrar$/i.test((b.value || b.textContent || '').trim()))) {
       noteStep('step2');
+      claveWaitSince = 0; SS.del('clavePending'); // эта услуга идёт без шлюза Cl@ve
+      const lot = extractLastLot(document.body.innerText);
+      if (lot) SS.set('lastLot', lot);
       if (!recently('entrar', 5000)) {
-        status(L('Перехожу дальше (Entrar)…', 'Proceeding (Entrar)…'));
+        const lotSuffix = lot ? (' · lote ' + lot) : '';
+        status(L('Перехожу дальше (Entrar' + lotSuffix + ')…', 'Proceeding (Entrar' + lotSuffix + ')…'));
         clickBtn('#btnEntrar', 'entrar');
       }
       return;
@@ -2992,11 +3747,15 @@
         status(otherApplicant ? L('Вписываю заявителя из моих данных…', 'Filling applicant details from My Personal Details…')
           : copyBtn ? L('Копирую данные из Cl@ve (как человек)…', 'Copying details from Cl@ve…')
           : L('Вписываю данные заявителя…', 'Filling applicant details…'));
-        const radio = DATA.docType === 'PASSPORT'
+        const docKind = String(DATA.docType || 'NIE').toUpperCase();
+        const radio = docKind === 'PASSPORT'
           ? document.querySelector('#rdbTipoDocPas, input[name="rdbTipoDoc"][value*="PAS"]')
-          : document.querySelector('#rdbTipoDocNie, input[name="rdbTipoDoc"][value*="N.I.E"]');
+          : docKind === 'DNI'
+            ? document.querySelector('#rdbTipoDocDni, input[name="rdbTipoDoc"][value*="D.N.I"], input[name="rdbTipoDoc"][value*="DNI"]')
+            : document.querySelector('#rdbTipoDocNie, input[name="rdbTipoDoc"][value*="N.I.E"]');
         const yr = document.querySelector('#txtAnnoCitado');
         const pais = document.querySelector('#txtPaisNac');
+        const hasCountry = !!(pais && DATA.country && String(DATA.country).trim());
         const fillRemainder = () => {
           if (radio && !radio.checked) radio.click();
           if (otherApplicant || !idField.value) fill(idField, DATA.docNumber);
@@ -3007,10 +3766,10 @@
         const steps = [];
         if (copyBtn) {
           steps.push(() => copyBtn.click());
-          steps.push(() => { fillRemainder(); if (pais) setSelectByText(pais, DATA.country); });
+          steps.push(() => { fillRemainder(); if (hasCountry) setSelectByText(pais, DATA.country); });
         } else {
           steps.push(fillRemainder);
-          if (pais) steps.push(() => setSelectByText(pais, DATA.country));
+          if (hasCountry) steps.push(() => setSelectByText(pais, DATA.country));
         }
         fillHumanly(steps, () => {
           status(L('Отправляю данные…', 'Submitting applicant details…'));
@@ -3047,16 +3806,20 @@
               status(L('⏸️ Ситы есть, но не в моих офисах — шаг не продолжаю', '⏸️ Slots exist, but not in your selected offices — pausing step'), '#ffd27f');
               return;
             }
+            const checkedTramKey = currentTramite().key;
             status(L('⏸️ Ситы есть, но не в моих офисах (предложено ' + opts.length + ') — продолжаю проверку', '⏸️ Slots exist, but not in your selected offices (' + opts.length + ' offered) — continuing search'), '#ffd27f');
             recordResult('OFFICE_NOTOURS', opts.length + L(' чужих', ' other'));
             recordHit();
+            recordCodAttempt({ submitted: true, codCode: '', found: false, svc: checkedTramKey });
+            decay429Penalty();
+            if (SS.get('sniperSlot')) markSniperCompleted();
             SS.del('deepFill'); // вердикт записан — глубина израсходована
             SS.del('clavePending'); // проверка завершена — флаг Cl@ve не переживает её
-            SS.del('viaVolver'); SS.del('volverMiss');
+            SS.del('viaVolver'); SS.del('volverMiss'); SS.del('viaRefresh');
             nextTramite(); // следующий цикл — следующая отмеченная услуга
             if (rhythmOn() || boostRun()) {
               scheduleNext(jitteredDelayMs(),
-                L('Не в моих офисах (', 'Not in selected offices (') + currentTramite().key + ')');
+                L('Не в моих офисах (', 'Not in selected offices (') + checkedTramKey + ')');
             } else {
               // разовая проверка дошла до вердикта — машина замолкает
               SS.del('once');
@@ -3078,53 +3841,86 @@
       return;
     }
 
-    // ШАГ 3.8 — новый экран слотов: календарь LIBRE/OCUPADO + КАПЧА
-    const bodyLow = document.body.innerText.toLowerCase();
-    if (bodyLow.includes('captcha') &&
-        (bodyLow.includes('citas disponibles') || /\blibre\b/i.test(document.body.innerText))) {
-      noteStep('slotsCaptcha');
-      markFound();
-      if (!recently('slotsCaptcha', 600000)) {
-        try {
-          let first = null;
-          const dates = [];
-          for (const el of document.querySelectorAll('td, a, input[type=button], button, div, span')) {
-            if (((el.textContent || el.value || '').trim().toUpperCase()) !== 'LIBRE') continue;
-            el.style.outline = '2px solid #7CFC00';
-            if (!first) first = el;
-            const cell = el.closest('td, li, div');
-            const t = ((cell ? cell.innerText : el.textContent) || '').trim()
-              .replace(/\s+/g, ' ').slice(0, 40);
-            if (t && !dates.includes(t)) dates.push(t);
-          }
-          if (first) first.click();
-          snapOnce('captcha', 'LIBRE: ' + (dates.join(' | ') || '—'));
-        } catch (e) {}
-        const cap = [...document.querySelectorAll('input[type=text]')]
-          .find((i) => /texto|captcha|codigo/i.test(
-            (i.placeholder || '') + ' ' + (i.id || '') + ' ' + (i.name || '')));
-        if (cap) { cap.focus(); cap.style.outline = '3px solid #e74c3c'; }
-        status(L('🎉 СИТЫ НА ЭКРАНЕ! Введи капчу и жми дальше!', '🎉 SLOTS ON SCREEN! Enter the captcha and click continue!'), '#7CFC00');
-        recordResult('SLOTS_CAPTCHA', currentTramite().key);
-        startAlertLoop('help');
-      }
-      return;
-    }
-
-    // ШАГ 4 — выбор слота (главный позитивный признак: слоты реально предложены)
-    const slot = document.querySelector('input[type=radio][id^="rdbCita"]');
-    if (slot) {
+    // ШАГ 4 — классический выбор слота радиокнопкой (с капчей на этой же странице или без неё)
+    const slotRadios = [...document.querySelectorAll('input[type=radio][id^="rdbCita"], input[type=radio][name*="cita" i]')]
+      .filter((r) => isVisibleEl(r) && !r.disabled);
+    if (slotRadios.length) {
       noteStep('step4');
       markFound();
+      const slot = slotRadios[0];
+      const hasCap = hasCaptchaPrompt();
+      if (hasCap) {
+        if (!recently('slotRadioCaptcha', 600000)) {
+          if (!slotRadios.some((r) => r.checked)) {
+            slot.click();
+            slot.checked = true;
+            slot.dispatchEvent(new Event('change', { bubbles: true }));
+          }
+          const lbl = slot.closest('label, tr, td');
+          const st = ((lbl ? lbl.innerText : '') || '').trim().replace(/\s+/g, ' ').slice(0, 120);
+          snapOnce('captcha', 'RADIO: ' + (st || slot.id));
+          const cap = findCaptchaInput();
+          if (cap) { cap.focus(); cap.style.outline = '3px solid #e74c3c'; }
+          status(L('🎉 СЛОТ ВЫБРАН! Введи код с картинки (капчу) и нажми Siguiente!', '🎉 SLOT SELECTED! Enter the image code (CAPTCHA) and click Siguiente!'), '#7CFC00');
+          recordResult('SLOTS_CAPTCHA', currentTramite().key);
+          startAlertLoop('help');
+        }
+        return; // НЕ жмём Siguiente с пустой капчей — дальше отправляет человек
+      }
       if (!recently('slot', 5000)) {
         const lbl = slot.closest('label, tr, td');
         const st = ((lbl ? lbl.innerText : '') || '').trim().replace(/\s+/g, ' ').slice(0, 120);
         status(L('🎉 Есть слот! Выбираю первый…', '🎉 Slot available! Selecting the first one…'), '#7CFC00');
         snapOnce('slot', st); // выбранный слот — в снимки (что именно взяли)
+        slot.click();
         slot.checked = true;
         slot.dispatchEvent(new Event('change', { bubbles: true }));
         const slotWaitMs = Math.round(1400 + Math.random() * 800); // 1.4–2.2s human pace so F5 WAF doesn't block slot submit
         setTimeout(() => { if (!stepMode()) clickBtn('#btnSiguiente', 'siguiente'); }, slotWaitMs);
+      }
+      return;
+    }
+
+    // ШАГ 3.8 — календарный экран слотов (#VistaMapa_Datatable / .ui-datepicker / LIBRE + КАПЧА).
+    // ВАЖНО: в календарной вёрстке ICP клик по «LIBRE» (confirmarHueco) сразу отправляет форму,
+    // поэтому НЕ кликаем LIBRE автоматически до ввода капчи человеком — подсвечиваем доступные
+    // слоты LIBRE и активные дни календаря, фокусируем поле капчи и зовём человека голосом.
+    const bodyLow = document.body.innerText.toLowerCase();
+    if (hasCalendarLayout() ||
+        (hasCaptchaPrompt() && (bodyLow.includes('citas disponibles') || /\blibre\b/i.test(document.body.innerText)))) {
+      noteStep('slotsCaptcha');
+      markFound();
+      if (!recently('slotsCaptcha', 600000)) {
+        let libreCount = 0;
+        try {
+          const dates = [];
+          const libreLinks = [...document.querySelectorAll('#VistaMapa_Datatable a[role="button"], a[onclick*="confirmarHueco"], td, a, button, input[type=button]')]
+            .filter((el) => isVisibleEl(el) && ((el.textContent || el.value || '').trim().toUpperCase()) === 'LIBRE');
+          for (const el of libreLinks) {
+            if (el.tagName === 'TD' && el.querySelector('a, button')) continue;
+            el.style.outline = '2px solid #36A477';
+            el.style.borderRadius = '3px';
+            libreCount++;
+            const row = el.closest('tr');
+            const timeTh = row ? row.querySelector('th') : null;
+            const t = ((timeTh ? timeTh.innerText + ' ' : '') + (el.textContent || '')).trim().replace(/\s+/g, ' ').slice(0, 40);
+            if (t && !dates.includes(t)) dates.push(t);
+          }
+          for (const dayLink of document.querySelectorAll('#datepicker td[data-handler="selectDay"]:not(.ui-state-disabled) > a')) {
+            if (isVisibleEl(dayLink)) dayLink.style.outline = '2px dashed #39A58C';
+          }
+          snapOnce('captcha', 'CALENDAR LIBRE (' + libreCount + '): ' + (dates.join(' | ') || '—'));
+        } catch (e) {}
+        const cap = findCaptchaInput();
+        if (cap) { cap.focus(); cap.style.outline = '3px solid #e74c3c'; }
+        status(libreCount > 0
+          ? L('🎉 КАЛЕНДАРЬ СИТ (' + libreCount + ' LIBRE)! Введи капчу и нажми зелёный слот LIBRE!',
+              '🎉 CALENDAR SLOTS (' + libreCount + ' LIBRE)! Enter CAPTCHA first, then click a green LIBRE slot!')
+          : L('🎉 КАЛЕНДАРЬ ОТКРЫТ! Выбери подсвеченный день, введи капчу и нажми LIBRE!',
+              '🎉 CALENDAR OPEN! Pick a highlighted day on the calendar, enter CAPTCHA, and click LIBRE!'),
+          '#7CFC00');
+        recordResult('SLOTS_CAPTCHA', currentTramite().key);
+        startAlertLoop('help');
       }
       return;
     }
@@ -3148,17 +3944,25 @@
       return;
     }
 
-    // ФИНАЛ — отметить согласие, но НЕ подтверждать. Дальше только человек.
+    // ФИНАЛ — отметить все чекбоксы обзора (#chkTotal, #enviarCorreo, #aceptaRgpd),
+    // но НЕ подтверждать. SMS-код и Confirmar — только человек.
     const smsField = document.querySelector('input[id*="sms" i], input[name*="sms" i], input[id*="codigo" i]');
     const confirmBtn = [...document.querySelectorAll('input[type=submit],input[type=button],button')]
       .find((b) => /confirmar/i.test(b.value || b.textContent || ''));
     if (smsField || confirmBtn) {
       noteStep('final');
       snapOnce('final'); // экран финала — в снимки: видно, что именно осталось человеку
-      const chk = document.querySelector('#chkTotal, input[type=checkbox]');
-      if (chk && !chk.checked) {
-        chk.checked = true;
-        chk.dispatchEvent(new Event('change', { bubbles: true }));
+      const reviewChecks = ['#chkTotal', '#enviarCorreo', '#aceptaRgpd']
+        .map((sel) => document.querySelector(sel))
+        .filter(Boolean);
+      const boxes = reviewChecks.length
+        ? reviewChecks
+        : [...document.querySelectorAll('input[type=checkbox]')].slice(0, 1);
+      for (const chk of boxes) {
+        if (!chk.checked) {
+          chk.checked = true;
+          chk.dispatchEvent(new Event('change', { bubbles: true }));
+        }
       }
       if (smsField) status(L('✅ ВВЕДИ SMS-КОД И НАЖМИ CONFIRMAR', '✅ ENTER SMS CODE AND CLICK CONFIRMAR'), '#7CFC00');
       else status(L('✅ Всё заполнено — проверь экран и нажми Confirmar', '✅ All filled — review the page and click Confirmar'), '#7CFC00');
@@ -3174,8 +3978,11 @@
   function markFound() {
     if (SS.get('found') !== '1') {
       SS.set('found', '1');
-      SS.del('viaVolver'); SS.del('volverMiss'); // метки ↩/↪ нужны только «сит нет»
+      SS.del('viaVolver'); SS.del('volverMiss'); SS.del('viaRefresh'); // метки нужны только «сит нет»
       resetErrors();
+      decay429Penalty();
+      recordCodAttempt({ submitted: true, codCode: '', found: true, svc: currentTramite().key });
+      if (SS.get('sniperSlot')) markSniperCompleted();
       snapOnce('found', currentTramite().key); // первый экран находки — в снимки
       // снимок страницы с ситами (раз на находку) — доказательство, что это ситы
       const snap = CONFIG.saveFoundHtml ? sendFoundSnapshot() : null;
@@ -3201,8 +4008,14 @@
     if (r && Date.now() - r.ts < 15 * 60000) {
       // v9.0: возобновляем тем же водителем, с которым ушли на Cl@ve
       if (r.driver === 'once') SS.set('once', '1'); else SS.set('on', '1');
+      if (r.boost === '1') {
+        SS.set('boost', '1');
+        if (r.driver !== 'once') SS.set('boostRun', '1');
+      }
       if (r.startUrl) SS.set('startUrl', r.startUrl);
       SS.set('tramIdx', r.tramIdx || '0');
+      if (r.activeTramKey && !samlErrCount) SS.set('activeTramKey', r.activeTramKey);
+      if (r.activeOfficeKey && !samlErrCount) SS.set('activeOfficeKey', r.activeOfficeKey);
       if (samlErrCount) {
         SS.del('clavePending'); // SAML failed: start cleanly from Step 1
       } else {
@@ -3337,10 +4150,36 @@
     setInterval(() => { if (!stepMode()) tick(); }, 600); // в пошаговом режиме — только по кнопке
     setInterval(heartbeat, 1000);
     setInterval(watchdog, 3000);
+    // Авто-пауза при реальном ручном действии человека на странице сайта (ev.isTrusted):
+    // клики по пустому фону, прокрутка и F5-перезагрузка НЕ ставят паузу, а печать в полях
+    // сайта или клик по кнопке/селекту/ссылке вне панели приостанавливают автомат, чтобы
+    // не мешать человеку (с утренним авто-возобновлением в 08:15 по Мадриду).
+    const canAutoPauseOnInput = () =>
+      driving() && !stepMode() && !foundMode() && !isAutoPaused() && !SS.get('clavePending') &&
+      lastKnownStep !== 'final' && lastKnownStep !== 'slotsCaptcha' && lastKnownStep !== 'step4';
+    document.addEventListener('mousedown', (ev) => {
+      if (!ev.isTrusted || !canAutoPauseOnInput()) return;
+      const t = ev.target && ev.target.closest ? ev.target : null;
+      if (!t || t.closest('#ck-panel-root, #ck-clave-badge, #cookie-law-info-bar')) return;
+      const ctrl = t.closest('input, select, textarea, button, a[href], [role="button"]');
+      if (!ctrl) return;
+      triggerAutoPause('click ' + ctrl.tagName.toLowerCase());
+    }, true);
+    document.addEventListener('keydown', (ev) => {
+      if (!ev.isTrusted || !canAutoPauseOnInput()) return;
+      if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+      if (/^(F\d+|Shift|Control|Alt|Meta|Tab|Escape|CapsLock|Arrow|Page|Home|End)/.test(ev.key || '')) return;
+      const t = ev.target && ev.target.closest ? ev.target : null;
+      if (!t || t.closest('#ck-panel-root, #ck-clave-badge')) return;
+      const field = t.closest('input, select, textarea, [contenteditable="true"]');
+      if (!field) return;
+      triggerAutoPause('type ' + field.tagName.toLowerCase());
+    }, true);
+
     // клик/фокус мгновенно оживляют вкладку после заморозки Chrome:
     // если проверка просрочена (вкладку морозили) — сразу открываем форму заново
     function onWake() {
-      if (!driving() || stepMode()) return;
+      if (!driving() || stepMode() || isAutoPaused()) return;
       const nextAt = parseInt(SS.get('nextAt') || '0', 10);
       if (nextAt && Date.now() >= nextAt && !recently('wakeReload', 5000)) {
         SS.del('nextAt'); waiting = false;

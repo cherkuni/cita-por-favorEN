@@ -35,11 +35,11 @@ It runs 100% locally in Chrome via **Tampermonkey**, checks for available appoin
 1. Open the Barcelona Extranjería page:
    [https://icp.administracionelectronica.gob.es/icpplustieb/citar?p=8](https://icp.administracionelectronica.gob.es/icpplustieb/citar?p=8)
 2. The dark **Cita Por Favor** panel will appear in the top-right corner (in **English** by default).
-3. Click **`⚙️ Settings`**:
-   - **`👤 Edit My Personal Details`**: Enter your NIE/Passport, Full Name, Birth Year, Nationality, Phone, and Email → click **Save My Personal Details**. *(Stored only locally inside Tampermonkey on your computer).*
-   - **`🔍 Search Settings`**: Select your procedure (e.g. *Fingerprints / Toma de Huellas*) and login method (e.g. **Via Cl@ve** → **With Digital Certificate in Chrome (eIdentifier)**) → click **Save Search Settings**.
-   - **`📍 Offices to Check`**: Leave unchecked to search all of Barcelona province, or select specific police stations.
-4. Click **`🔍 Check Once Now`** to test a single run, or **`▶ Start Checking`** to run on the configured schedule.
+3. Configure your search in the panel:
+   - **`👤 Edit My Personal Details`**: Enter your Document Type (`NIE` / `PASSPORT` / `DNI`), Document Number, Full Name, Birth Year, Nationality, Phone, and Email → click **Save Personal Details**. *(Stored only locally inside Tampermonkey on your computer).*
+   - **`🔍 Edit Search Settings`**: Select your procedure(s) (including optional **Madrid Sniper Hours** like `09:01, 11:31, 14:01` for *Gestión Migratoria* or Hybrid 24/7 *Toma de Huellas* + *Gestión Migratoria*), login method (**Via Cl@ve** → **With Digital Certificate in Chrome (eIdentifier)** with zero-cost in-place Cl@ve form refresh), and `Cod. Oper.` daily limit protection → click **Save Search Settings**.
+   - **`📍 Office Selection`**: Leave unchecked to search all of Barcelona province, or select specific police stations.
+4. Click **`Check Now (Single Check)`** to test a single run, or **`Start Checking`** to run on the configured schedule (with live Madrid daily NIE request & `Cod. Oper.` tracking in the Status Card).
 
 ---
 
