@@ -1,44 +1,40 @@
-# Cita Por Favor — Public Release Changelog (EN / RU)
-
-Only public release changes are listed here. No personal data or private diagnostic logs are included.
+# Cita Por Favor — Release Changelog (EN / RU)
 
 ---
 
-## 9.26.0 — Zero-Cost Cl@ve Form Refresh, Madrid Sniper Schedule, `Cod. Oper.` Tracker & Calendar/WAF Upgrades
+## 9.26.0 — Cl@ve Zero-Cost Refresh, Madrid Drop-Hour Sniper, Daily Limit Tracker & Booking Flow Upgrades
 
 ### English
-- **Zero-Cost In-Place Cl@ve Form Refresh (`/acEntrada`)**: When checking via Cl@ve and the authenticated applicant form already displays the *"no hay citas disponibles"* banner, subsequent checks refresh `/acEntrada` directly via a clean `GET` inside the active session instead of restarting from Step 1 and bouncing through `pasarela.clave.gob.es` — spending **0 daily NIE attempts** and reducing F5 WAF session pressure.
-- **Madrid-Time Sniper Schedule & Hybrid Mode (`Gestión Migratoria` + 24/7 `Toma de Huellas`)**: Added configurable `Europe/Madrid` drop windows (default `09:01, 11:31, 14:01`) for `Expedición de Tarjetas (Gestión Migratoria)`:
-  - **Hybrid Mode** (when `Toma de Huellas` + `Gestión Migratoria` are checked together): watches `Toma de Huellas` continuously on schedule while firing `Gestión Migratoria` at the exact Madrid drop windows (retrying up to 4 times within the 15-minute window on peak-hour HTTP 5xx or session timeouts).
-  - **Standalone Sniper Mode** (when only `Gestión Migratoria` is checked): sleeps between scheduled Madrid windows so daily NIE attempts are not burned between drops.
-- **Daily NIE Request & `Cod. Oper.` Tracker (`Europe/Madrid`)**: Added a compact clickable summary bar in the panel's Status Card showing today's submitted NIE requests, clean verdicts, 0-cost Cl@ve banner checks, active `Cod. Oper.` restrictions, automatic **mid-day restriction lift detection**, and an optional pause until `00:00` Madrid for unscheduled non-Cl@ve checks.
-- **Safe Calendar & 3-Slot Radio + CAPTCHA Handling & Full Review Checkboxes**:
-  - Recognizes both `#VistaMapa_Datatable` / `.ui-datepicker` calendar booking layouts and 3-slot radio pages (with or without CAPTCHA).
-  - Highlights clickable `LIBRE` time slots and enabled calendar days and focuses the CAPTCHA input without prematurely clicking `confirmarHueco` or `Siguiente` while the CAPTCHA code is empty.
-  - Automatically checks all final review checkboxes (`#chkTotal`, `#enviarCorreo`, `#aceptaRgpd`) while leaving SMS OTP and final `Confirmar` to the user, and recognizes `Nº de Justificante de cita` confirmation pages.
-- **HTTP 5xx / `@firma` Recovery, Adaptive 429 Cushion, `;jsessionid` & `Salir` In-Session Exit**:
-  - Quietly recovers from HTTP `500 / 502 / 503 / 504 / 408` and `@firma` certificate validation errors without triggering false Cl@ve voice alerts or 429 reload loops.
-  - Expands F5 WAF / HTTP 429 detection (never misclassifying CAPTCHA pages as WAF blocks) and adds an adaptive `+30s` pace cushion after HTTP 429 responses.
-  - Strips Tomcat `;jsessionid` path parameters, auto-dismisses overlapping cookie banners, and uses `Salir` / `salirInicio` for clean in-session exits when `Volver` is absent.
-- **`Recogida de Tarjeta` Lot Number, Multi-Office Rotation & `DNI` Support**: Extracts and displays the office's public `último lote recibido` card batch number on `acInfo` and in the check log, rotates selected pickup offices automatically when 2+ offices are checked for `Recogida`, adds `DNI` to document types (`NIE` / `PASSPORT` / `DNI`), and makes nationality matching accent-insensitive and safe when blank.
-- **Trusted Page-Interaction Auto-Pause & `08:15` Madrid Morning Auto-Resume**: Automatically pauses checking when you manually type or click controls on the site page outside the panel (ignoring scrolling, blank background clicks, and `F5` reloads), with a one-click **Resume Checking** button and automatic morning resume at `08:15` Madrid time for overnight pauses.
+- **Cl@ve Refresh Without Spending Daily NIE Attempts**: When signed in via Cl@ve and the form already shows *"no hay citas disponibles"*, the checker now refreshes that screen directly inside your active session instead of restarting from Step 1 and re-entering the Cl@ve gateway — spending **0 of your daily NIE attempts** and avoiding unnecessary firewall blocks.
+- **Madrid Drop-Hour Sniper & Hybrid Mode (`Gestión Migratoria` + 24/7 `Toma de Huellas`)**: Configurable Madrid release times (default `09:01, 11:31, 14:01`) for *Expedición de Tarjetas (Gestión Migratoria)* in **Search Settings**:
+  - **Hybrid Mode** (*Toma de Huellas* + *Gestión Migratoria* checked together): watches *Toma de Huellas* continuously while checking *Gestión Migratoria* only at the scheduled Madrid drop hours (with up to 4 quick retries if the site throws peak-hour 500/503 errors).
+  - **Standalone Sniper Mode** (*Gestión Migratoria* only): waits quietly between scheduled Madrid windows so your daily NIE attempt limit isn't burned before slots drop.
+- **Daily NIE Attempt & `Cod. Oper.` Status Bar**: Added an expandable summary in the top Status Card showing today's submitted NIE requests (in Madrid time), clean checks, 0-cost Cl@ve checks, active `Cod. Oper.` daily restrictions, automatic **mid-day restriction lift detection**, and an optional pause until `00:00` Madrid for unscheduled non-Cl@ve checks.
+- **Improved Calendar & Slot Booking Assistance**:
+  - Supports both the interactive slot calendar and classic 3-slot radio screens (with or without CAPTCHA).
+  - Highlights free `LIBRE` time slots and clickable calendar days, pre-selects available radio slots, and focuses the CAPTCHA box without prematurely submitting an empty code.
+  - Automatically ticks all required final review checkboxes (including GDPR consent and email confirmation copy) while leaving the SMS code and final **Confirmar** click to you.
+- **Better Site Error & Firewall Resilience**:
+  - Recovers quietly from HTTP `500 / 502 / 503 / 504 / 408` server errors and `@firma` certificate glitches without false voice alerts or rapid reload loops.
+  - Automatically adds a `+30s` pace cushion after `429 Too Many Requests`, closes overlapping cookie banners, handles `;jsessionid` URLs, and uses `Salir` when `Volver` isn't shown to keep the same browser session alive.
+- **TIE Pickup (`Recogida`) Batch Lot Number, Multi-Office Rotation & `DNI` Support**: Displays the police station's latest received card batch (`último lote recibido`) in the status bar and log, rotates through your selected pickup offices when 2+ offices are checked for `Recogida`, adds `DNI` alongside `NIE` and `PASSPORT`, and matches country names regardless of accents.
+- **Smart Auto-Pause & `08:15` Madrid Morning Resume**: Pauses automatically if you manually type or click controls on the booking page (scrolling, blank clicks, and `F5` reload won't pause it), shows a one-click **Resume Checking** button, and automatically resumes at `08:15` Madrid time if left paused overnight.
 
 ### Русский
-- **Обновление экрана Cl@ve на месте без траты дневного лимита NIE (`/acEntrada`)**: если при входе через Cl@ve на экране заявителя уже висит баннер *«no hay citas disponibles»*, следующая проверка той же услуги обновляет `/acEntrada` чистым `GET`-запросом внутри текущей сессии без выхода на Шаг 1 и повторного редиректа через `pasarela.clave.gob.es` — **0 трат дневного лимита попыток на NIE** и минимум нагрузки на F5 WAF.
-- **Расписание снайпера по Мадриду и гибридный режим (`Gestión Migratoria` + `Toma de Huellas` 24/7)**: настраиваемые часы выброса слотов по времени `Europe/Madrid` (по умолчанию `09:01, 11:31, 14:01`) для `Expedición de Tarjetas (Gestión Migratoria)`:
-  - **Гибридный режим** (отмечены `Toma de Huellas` + `Gestión Migratoria`): круглосуточно следит за `Toma de Huellas` по выбранному ритму и прицельно проверяет `Gestión Migratoria` строго в заданные часы по Мадриду (до 4 быстрых повторов внутри 15-минутного окна при пиковых ошибках 500/502/503).
-  - **Одиночный снайпер** (отмечена только `Gestión Migratoria`): спит между заданными окнами по Мадриду, не сжигая дневной лимит запросов NIE.
-- **Трекер дневных запросов NIE и статуса `Cod. Oper.` (по времени Мадрида)**: в карточку статуса добавлена компактная раскрывающаяся строка учёта отправленных за день запросов NIE, чистых ответов, проверок баннера Cl@ve (0 трат лимита), активного ограничения `Cod. Oper.`, автоматического определения **снятия ограничения среди дня** и опциональной паузы до `00:00` Мадрида вне расписания.
-- **Безопасная работа с календарём слотов, радиокнопками с капчей и всеми галочками финала**:
-  - Распознаёт как календарную сетку (`#VistaMapa_Datatable` / `.ui-datepicker`), так и классические радиокнопки `rdbCita` (с капчей и без).
-  - Подсвечивает слоты `LIBRE` и доступные дни календаря, фокусирует поле капчи и не отправляет пустую капчу преждевременным кликом по `LIBRE` или `Siguiente`.
-  - На финальном экране проверки автоматически отмечает все чекбоксы (`#chkTotal`, `#enviarCorreo`, `#aceptaRgpd`), оставляя SMS-код и `Confirmar` человеку, а после подтверждения распознаёт страницу по `Nº de Justificante de cita`.
-- **Обработка HTTP 5xx / `@firma`, адаптивный запас после 429, `;jsessionid` и мягкий выход через `Salir`**:
-  - Серверные ошибки `500 / 502 / 503 / 504 / 408` и сбои проверки сертификата `@firma` больше не вызывают ложную тревогу Cl@ve и циклы рестартов.
-  - Расширено распознавание WAF / 429 (с защитой от ложного срабатывания на страницах капчи) и добавлена адаптивная прибавка `+30 с` к темпу после HTTP 429.
-  - Поддержаны URL с `;jsessionid`, авто-закрытие перекрывающей плашки cookies и выход внутри сессии через `Salir` / `salirInicio`, когда кнопки `Volver` нет.
-- **Номер лота `Recogida de Tarjeta`, перебор офисов выдачи и документ `DNI`**: публичный номер последнего полученного лота карт (`último lote recibido`) с экрана `acInfo` показывается в статусе и журнале; при выборе 2+ офисов для `Recogida` скрипт перебирает их по очереди; в типы документа добавлен `DNI` (`NIE` / `PASSPORT` / `DNI`); выбор страны стал нечувствительным к диакритикам и безопасным при пустом поле.
-- **Авто-пауза при ручных действиях на странице и утреннее авто-возобновление в `08:15` по Мадриду**: печать в полях сайта или клик по элементам формы вне панели ставит аккуратную авто-паузу (клики по фону, прокрутка и `F5` паузу не вызывают) с кнопкой **«Возобновить проверку»** и автоматическим утренним стартом в `08:15` Мадрида после ночной паузы.
+- **Обновление Cl@ve без траты дневного лимита попыток на NIE**: если при входе через Cl@ve на форме уже висит *«no hay citas disponibles»*, скрипт обновляет этот экран прямо внутри активной сессии без возврата на Шаг 1 и повторного входа через шлюз Cl@ve — **0 трат дневного лимита NIE** и минимум риска блокировок.
+- **Снайпер по часам Мадрида и гибридный режим (`Gestión Migratoria` + `Toma de Huellas` 24/7)**: настраиваемые часы выброса слотов по времени Мадрида (по умолчанию `09:01, 11:31, 14:01`) для *Expedición de Tarjetas (Gestión Migratoria)* в «Настройках поиска»:
+  - **Гибридный режим** (отмечены *Toma de Huellas* + *Gestión Migratoria*): круглосуточно следит за *Toma de Huellas* по выбранному ритму и прицельно проверяет *Gestión Migratoria* строго в заданные часы по Мадриду (до 4 быстрых повторов при пиковых ошибках сервера 500/503).
+  - **Одиночный снайпер** (отмечена только *Gestión Migratoria*): ждёт между заданными окнами по Мадриду, не сжигая дневной лимит попыток на NIE раньше времени.
+- **Счётчик дневных запросов NIE и статуса `Cod. Oper.`**: в верхнюю карточку статуса добавлена раскрывающаяся строка учёта отправленных за день запросов NIE (по Мадриду), чистых ответов, бесплатных проверок баннера Cl@ve, ограничения `Cod. Oper.`, автоматического определения **снятия ограничения среди дня** и опциональной паузы до `00:00` Мадрида вне расписания.
+- **Удобная работа с календарём слотов, капчей и финальным экраном**:
+  - Поддерживает как календарь слотов, так и классический выбор из 3 радиокнопок (с капчей и без).
+  - Подсвечивает свободные слоты `LIBRE` и доступные дни календаря, фокусирует поле капчи и не отправляет пустую капчу раньше времени.
+  - На финальном экране автоматически отмечает все нужные галочки согласия и копии записи на e-mail, оставляя ввод SMS-кода и кнопку **Confirmar** человеку.
+- **Устойчивость к ошибкам сайта и блокировкам**:
+  - Спокойно переживает ошибки сервера `500 / 502 / 503 / 504 / 408` и сбои проверки сертификата `@firma` без ложных голосовых вызовов и циклов перезагрузки.
+  - Добавляет адаптивный запас `+30 с` после ошибки `429 Too Many Requests`, закрывает перекрывающую плашку cookies, понимает ссылки с `;jsessionid` и мягко выходит через `Salir`, когда нет кнопки `Volver`.
+- **Номер лота `Recogida de Tarjeta`, перебор офисов выдачи и документ `DNI`**: показывает номер последнего полученного отделением лота готовых карт (`último lote recibido`) в статусе и журнале, по очереди проверяет выбранные офисы выдачи при 2+ галочках на `Recogida`, добавляет тип документа `DNI` (`NIE` / `PASSPORT` / `DNI`) и сопоставляет страну без учёта ударений.
+- **Умная авто-пауза и утренний старт в `08:15` по Мадриду**: при ручном клике по элементам формы или вводе текста на странице ставит авто-паузу (прокрутка, клик по фону и `F5` паузу не вызывают) с кнопкой **«Возобновить проверку»** и автоматическим утренним запуском в `08:15` Мадрида после ночной паузы.
 
 ---
 

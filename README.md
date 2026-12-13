@@ -20,6 +20,17 @@ It runs 100% locally in Chrome via **Tampermonkey**, checks for available appoin
 
 ---
 
+## Key Features & Practical Tips
+
+- **🔐 Digital Certificate / Cl@ve Support (Saves Your Daily NIE Limit)**: Signing in via Cl@ve (`With Digital Certificate in Chrome (eIdentifier)`) gives better slot visibility and refreshes the availability screen in place — spending **0 of your daily NIE attempts** until slots actually open.
+- **🎯 Madrid Drop-Hour Sniper & Hybrid Mode**: Non-Cl@ve procedures like *Expedición de Tarjetas (Gestión Migratoria)* consume one of your ~5 daily NIE attempts on every check. Configure **Madrid Sniper Hours** (default `09:01, 11:31, 14:01`) to either watch *Toma de Huellas* 24/7 while firing *Gestión Migratoria* only at drop times (**Hybrid Mode**), or sleep between drops (**Standalone Sniper**).
+- **🛡️ Live Daily NIE & `Cod. Oper.` Tracker**: The top Status Card tracks how many NIE requests you have sent today (Madrid time), flags temporary `Cod. Oper.` daily restrictions, and detects when a restriction lifts mid-day.
+- **🗓️ Smart Booking & Voice Alerts**: Highlights free `LIBRE` calendar slots/days, pre-selects radio slots, fills your phone/email at a natural human pace, ticks all review checkboxes (including email confirmation copy), and calls you out loud via browser voice — you only type any CAPTCHA / SMS code and click **Confirmar**.
+- **🏥 Flexible Office & `Recogida` Lot Support**: Search the whole province, filter to preferred police stations, or check specific pickup stations for *Recogida de Tarjeta* (automatically displaying the station's latest received card batch `lote` number).
+- **⏸️ Hands-Off Safety & Auto-Pause**: Respects sliding-window firewall limits (`≤5 checks / 11 min`), recovers automatically from Cl@ve SAML and HTTP `500/502/503` errors, pauses immediately if you click or type on the page yourself, and auto-resumes at `08:15` Madrid time if left paused overnight.
+
+---
+
 ## Quick Start (Windows, macOS & Linux)
 
 ### 1. Install Tampermonkey & Enable User Scripts
